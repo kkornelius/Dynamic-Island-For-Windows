@@ -118,6 +118,7 @@ struct App {
     run_for_ms: Option<u64>,
     test_topmost_off: bool,
     test_water_notified: bool,
+    test_water_sounds: u32,
     test_anchored: bool,
     test_floating_restored: bool,
     test_floating_anchor: (i32, i32),
@@ -218,10 +219,10 @@ impl App {
             .position
             .map(|p| (p[0], p[1]))
             .unwrap_or_else(|| default_anchor(scale));
-        let anchor = if state.config.dock_mode == crate::storage::DockMode::Anchored {
+        let anchor = if state.config.dock_mode.is_attached() {
             state
                 .config
-                .anchored_position
+                .position_for(state.config.dock_mode)
                 .map(|p| (p[0], p[1]))
                 .unwrap_or_else(|| anchored_anchor(floating))
         } else {
@@ -302,6 +303,7 @@ impl App {
                 .map(|s| s.clamp(1, 86400) * 1000),
             test_topmost_off: false,
             test_water_notified: false,
+            test_water_sounds: 0,
             test_anchored: false,
             test_floating_restored: false,
             test_floating_anchor: anchor,
@@ -334,11 +336,12 @@ impl App {
                 ui::expanded_height(&self.state),
             )
         } else {
-            (ui::COMPACT_WIDTH, ui::COMPACT_HEIGHT)
+            ui::compact_size(&self.state)
         };
         (size.0 + 2 * ui::gutter(&self.state), size.1)
     }
     fn layout(&mut self, animate: bool) {
+        self.play_notice_sound();
         let animate = animate && self.surface_visible();
         if self.dragging || (self.browser_hidden && self.browser_fade.active(now_ms())) {
             return;
@@ -412,8 +415,8 @@ impl App {
     // Store a stable capsule anchor. Expanded panels fit the screen without changing it.
     fn clamp_position(&mut self) {
         self.anchor = self.fitted_anchor((
-            ui::COMPACT_WIDTH + 2 * ui::gutter(&self.state),
-            ui::COMPACT_HEIGHT,
+            ui::compact_size(&self.state).0 + 2 * ui::gutter(&self.state),
+            ui::compact_size(&self.state).1,
         ));
     }
     fn fitted_anchor(&self, size: (i32, i32)) -> (i32, i32) {
@@ -430,7 +433,7 @@ impl App {
                 ..Default::default()
             };
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let anchored = self.state.config.dock_mode == crate::storage::DockMode::Anchored;
+                let anchored = self.state.config.dock_mode.is_attached();
                 let r = if anchored {
                     info.rcMonitor
                 } else {
@@ -471,7 +474,12 @@ impl App {
         crate::motion::DockPose {
             anchor: [anchor.0 as f32, anchor.1 as f32],
             size: [size.0 as f32, size.1 as f32],
-            attached: if self.state.config.dock_mode == crate::storage::DockMode::Anchored {
+            attached: if self.state.config.dock_mode.is_attached() {
+                1.0
+            } else {
+                0.0
+            },
+            notch: if self.state.config.dock_mode == crate::storage::DockMode::Notch {
                 1.0
             } else {
                 0.0
@@ -510,7 +518,8 @@ impl App {
             now,
             [
                 (point[0] - (body[0] + body[2] / 2.0)) / (400.0 * self.scale),
-                (point[1] - (body[1] + 29.0 * self.scale)) / (300.0 * self.scale),
+                (point[1] - (body[1] + ui::compact_size(&self.state).1 as f32 / 2.0 * self.scale))
+                    / (300.0 * self.scale),
             ],
             idle && near,
         );
@@ -570,7 +579,21 @@ impl App {
         }
     }
     fn sync_visibility(&mut self) {
+        self.sync_spotify_lyrics();
         let now = now_ms();
+        if self.state.advance_notices(now, self.surface_visible()) {
+            let compact = ui::compact_size(&self.state);
+            self.size = (compact.0 + 2 * ui::gutter(&self.state), compact.1);
+            self.target = self.desired_size();
+            self.animation = Some(crate::motion::Spring::new(
+                now,
+                self.size,
+                self.target,
+                None,
+                crate::motion::Kind::Notice,
+            ));
+        }
+        self.play_notice_sound();
         if !self.base_visible() {
             self.browser_fade.snap(!self.browser_hidden);
             self.stop_browser_fade_timer();
@@ -653,6 +676,11 @@ impl App {
                 self.state.interaction.minimize();
             }
             self.layout(false);
+        } else {
+            // Fullscreen games may recreate the Windows media provider while
+            // our window is hidden. Restore input and rebind the live source.
+            self.frame_clock.acknowledge();
+            self.media.recover();
         }
         self.sync_visibility();
         self.schedule();
@@ -714,13 +742,14 @@ impl App {
     }
     fn browser_space_tick(&mut self) {
         let allow = self.browser_eligible();
-        let a = self.fitted_anchor((ui::COMPACT_WIDTH, ui::COMPACT_HEIGHT));
-        let half = (ui::COMPACT_WIDTH + 2 * ui::gutter(&self.state)) as f32 * self.scale / 2.0;
+        let compact = ui::compact_size(&self.state);
+        let a = self.fitted_anchor((compact.0 + 2 * ui::gutter(&self.state), compact.1));
+        let half = (compact.0 + 2 * ui::gutter(&self.state)) as f32 * self.scale / 2.0;
         let area = crate::browser_space::Rect(
             (a.0 as f32 - half).floor() as i32,
             a.1,
             (a.0 as f32 + half).ceil() as i32,
-            a.1 + (ui::COMPACT_HEIGHT as f32 * self.scale).ceil() as i32,
+            a.1 + (compact.1 as f32 * self.scale).ceil() as i32,
         );
         let window = if allow {
             crate::browser_space::target(self.hwnd, area)
@@ -830,11 +859,9 @@ impl App {
                 };
                 self.dragging = false;
                 self.clamp_position();
-                if self.state.config.dock_mode == crate::storage::DockMode::Anchored {
-                    self.state.config.anchored_position = Some([self.anchor.0, self.anchor.1]);
-                } else {
-                    self.state.config.position = Some([self.anchor.0, self.anchor.1]);
-                }
+                self.state
+                    .config
+                    .set_position(self.state.config.dock_mode, [self.anchor.0, self.anchor.1]);
                 self.state.save();
             } else {
                 self.dragging = false;
@@ -867,10 +894,7 @@ impl App {
             },
             if media {
                 s.lyrics
-                    .document()
-                    .and_then(|d| {
-                        d.active(s.lyrics.position(&s.media, now, s.config.lyrics_offset_ms))
-                    })
+                    .active_index(&s.media, now, s.config.lyrics_offset_ms)
                     .map(|i| i as u64 + 1)
                     .unwrap_or(0)
             } else {
@@ -921,6 +945,7 @@ impl App {
         let alpha = self.browser_fade.alpha(now_ms(), self.state.config.opacity);
         let c = self.canvas.as_mut().unwrap();
         c.set_dock_mix(self.dock_animation.map(|_| pose.attached));
+        c.set_notch_mix(self.dock_animation.map(|_| pose.notch));
         c.set_partial(if reusable { partial } else { None });
         let testing_pulse = self.test_pulse_source.is_some();
         c.profiling = self.transition_profile || testing_pulse;
@@ -945,7 +970,7 @@ impl App {
                 28
             } else {
                 if self.state.notices.is_empty() {
-                    ui::COMPACT_HEIGHT / 2
+                    ui::compact_size(&self.state).1 / 2
                 } else {
                     41
                 }
@@ -1053,11 +1078,8 @@ impl App {
         {
             delay = delay.min(self.state.weather.refresh_after_ms - now);
         }
-        if self.state.config.water.enabled
-            && !self.state.water.pending
-            && self.state.water.next_due > now
-        {
-            let remaining = self.state.water.next_due - now;
+        if self.state.config.water.enabled && self.state.water.wake_due() > now {
+            let remaining = self.state.water.wake_due() - now;
             delay = delay.min(remaining);
             if self.state.visible
                 && self.state.expanded
@@ -1068,7 +1090,7 @@ impl App {
                 delay = delay.min(crate::timer::next_display_change(remaining));
             }
         }
-        if !self.state.notices.is_empty() {
+        if !self.state.notices.is_empty() && self.surface_visible() {
             delay = delay.min(self.state.notice_until.saturating_sub(now));
         }
         if self.state.visible && self.state.notices.is_empty() && self.state.media.playing {
@@ -1121,6 +1143,22 @@ impl App {
             }
         }
     }
+    fn play_notice_sound(&mut self) {
+        let visible = self.surface_visible();
+        if let Some(notice) = self.state.notices.front_mut()
+            && notice.take_water_sound(visible, self.state.config.alarm_sound)
+        {
+            let played = crate::sound::water_reminder();
+            if self.self_test && played {
+                self.test_water_sounds += 1;
+            }
+            if !played {
+                self.state
+                    .store
+                    .log("Water reminder sound could not start.");
+            }
+        }
+    }
     fn notify(&mut self, title: &str, detail: &str, tab: Tab) {
         self.state.notify(
             Notice {
@@ -1128,9 +1166,11 @@ impl App {
                 detail: detail.into(),
                 tab,
                 device: None,
+                sound_pending: true,
             },
             now_ms(),
         );
+        self.state.advance_notices(now_ms(), self.surface_visible());
     }
     fn tick(&mut self) {
         let now = now_ms();
@@ -1170,9 +1210,7 @@ impl App {
         if old_day != self.state.water.day {
             self.state.save();
         }
-        if !self.state.notices.is_empty() && now >= self.state.notice_until {
-            self.state.dismiss_notice(now);
-        }
+        self.state.advance_notices(now, self.surface_visible());
         self.layout(true);
         self.schedule();
     }
@@ -1211,16 +1249,31 @@ impl App {
                 Event::Lyrics(key, status) => {
                     if self.state.lyrics.key.as_ref() == Some(&key) {
                         self.state.lyrics.status = status;
+                        self.sync_spotify_lyrics();
                         redraw = true;
+                    }
+                }
+                Event::SpotifyLyrics(key, live) => {
+                    if self
+                        .state
+                        .lyrics
+                        .key
+                        .as_ref()
+                        .is_some_and(|current| key.can_reuse(current))
+                    {
+                        redraw |= match (&self.state.lyrics.live, &live) {
+                            (Some(previous), Some(next)) => !previous.same_content(next),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        self.state.lyrics.live = live;
                     }
                 }
                 Event::AudioStatus(status) => {
                     self.state.audio_status = status;
-                    redraw = true;
                 }
                 Event::BluetoothStatus(status) => {
                     self.state.bluetooth_status = status;
-                    redraw = true;
                 }
                 Event::Bluetooth {
                     name,
@@ -1298,10 +1351,8 @@ impl App {
                         redraw = true;
                     }
                 }
-                Event::Error(message) => {
+                Event::Diagnostic(message) => {
                     self.state.store.log(&message);
-                    self.state.status = message;
-                    redraw = true;
                 }
             }
         }
@@ -1349,12 +1400,37 @@ impl App {
                 .log(&format!("Window rendering failed: {}", e.code()));
         }
     }
+    fn sync_spotify_lyrics(&mut self) {
+        let enabled = self.state.config.online_lyrics
+            && self.surface_visible()
+            && self.state.media.available
+            && self.state.media.spotify()
+            && !self
+                .state
+                .lyrics
+                .document()
+                .is_some_and(|doc| !doc.lines.is_empty());
+        self.media.set_spotify_lyrics(enabled);
+        if !enabled {
+            self.state.lyrics.live = None;
+        }
+    }
     fn refresh_lyrics(&mut self, force: bool) {
-        let key = TrackKey::from_media(&self.state.media);
-        if !force && key == self.state.lyrics.key {
+        let mut key = TrackKey::from_media(&self.state.media);
+        let reuse = match (&self.state.lyrics.key, &key) {
+            (Some(previous), Some(next)) => previous.can_reuse(next),
+            (None, None) => true,
+            _ => false,
+        };
+        if !force && reuse {
+            self.sync_spotify_lyrics();
             return;
         }
+        if reuse {
+            key = self.state.lyrics.key.clone();
+        }
         self.state.lyrics.key = key.clone();
+        self.state.lyrics.live = None;
         self.state.lyrics.scroll = 0;
         self.state.lyrics.status = if key.is_some() {
             LyricsStatus::Loading
@@ -1368,6 +1444,7 @@ impl App {
                 force,
             });
         }
+        self.sync_spotify_lyrics();
     }
     fn color_point(&self, lp: LPARAM) -> (f32, f32) {
         let (origin, top) = self.content_origin();
@@ -1600,8 +1677,7 @@ impl App {
             self.state.interaction.pin();
         }
         self.state.editing = Some(field);
-        self.state.edit_select_all =
-            field == EditField::Stroke || matches!(field, EditField::Timer(_));
+        self.state.edit_select_all = field == EditField::Stroke || field.numeric();
         unsafe {
             self.edit_previous = Some(GetForegroundWindow());
             let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & !WS_EX_NOACTIVATE.0;
@@ -1613,6 +1689,17 @@ impl App {
     fn end_edit(&mut self) {
         if let Some(EditField::Timer(part)) = self.state.editing {
             self.commit_timer_input(part);
+        }
+        if self.state.editing == Some(EditField::WaterInterval)
+            && let Some(minutes) = crate::reminders::parse_interval_minutes(&self.state.edit_text)
+            && minutes != self.state.config.water.interval_minutes
+        {
+            self.state.config.water.interval_minutes = minutes;
+            self.state
+                .water
+                .reschedule(now_ms(), &self.state.config.water);
+            self.state.save();
+            self.schedule();
         }
         if self.state.editing == Some(EditField::Note) {
             self.queue_note(true);
@@ -1636,6 +1723,7 @@ impl App {
     fn submit_edit(&mut self) {
         match self.state.editing {
             Some(EditField::Timer(_)) => self.end_edit(),
+            Some(EditField::WaterInterval) => self.end_edit(),
             Some(EditField::Note) => self.end_edit(),
             Some(EditField::City) => {
                 let query = self.state.edit_text.trim().to_string();
@@ -1695,12 +1783,20 @@ impl App {
         self.state.edit_select_all = true;
         self.paint();
     }
-    fn timer_char(&mut self, character: u32) {
-        let Some(EditField::Timer(part)) = self.state.editing else {
-            return;
+    fn numeric_char(&mut self, character: u32) {
+        let part = match self.state.editing {
+            Some(EditField::Timer(part)) => Some(part),
+            Some(EditField::WaterInterval) => None,
+            _ => return,
         };
         match character {
-            9 => self.edit_timer(part.other()),
+            9 => {
+                if let Some(part) = part {
+                    self.edit_timer(part.other());
+                } else {
+                    self.end_edit();
+                }
+            }
             13 => self.end_edit(),
             27 => {
                 self.state.edit_text.clear(); // Empty input cancels instead of changing the duration.
@@ -1717,9 +1813,12 @@ impl App {
             }
             22 => {
                 if let Ok(text) = crate::notes::clipboard::paste(self.hwnd)
-                    && part
-                        .replace(self.state.timer.duration_ms / 1000, &text)
-                        .is_some()
+                    && match part {
+                        Some(part) => part
+                            .replace(self.state.timer.duration_ms / 1000, &text)
+                            .is_some(),
+                        None => crate::reminders::parse_interval_minutes(&text).is_some(),
+                    }
                 {
                     self.state.edit_text = text.trim().to_string();
                     self.state.edit_select_all = false;
@@ -1753,6 +1852,11 @@ impl App {
                 | Action::Duration(_)
                 | Action::TimerToggle
                 | Action::TimerReset
+                | Action::WaterConfirm
+                | Action::WaterSnooze
+                | Action::WaterToggle
+                | Action::WaterSchedule
+                | Action::Adjust(Setting::WaterInterval, _)
         ) {
             self.end_edit();
         }
@@ -1773,6 +1877,14 @@ impl App {
         let mut persist = false;
         match action {
             Action::TimerEdit(part) => self.edit_timer(part),
+            Action::WaterIntervalEdit => {
+                if self.state.editing != Some(EditField::WaterInterval) {
+                    self.end_edit();
+                    self.begin_edit(EditField::WaterInterval);
+                }
+                self.state.edit_text = self.state.config.water.interval_minutes.to_string();
+                self.state.edit_select_all = true;
+            }
             Action::NoteEdit => self.begin_edit(EditField::Note),
             Action::IconAttribution => unsafe {
                 windows::Win32::UI::Shell::ShellExecuteW(
@@ -1856,24 +1968,21 @@ impl App {
                 if mode != self.state.config.dock_mode {
                     let from = self.dock_pose(now);
                     let previous = self.dock_animation;
-                    if self.state.config.dock_mode == crate::storage::DockMode::Floating {
-                        self.state.config.position = Some([self.anchor.0, self.anchor.1]);
-                    } else {
-                        self.state.config.anchored_position = Some([self.anchor.0, self.anchor.1]);
-                    }
-                    self.anchor = if mode == crate::storage::DockMode::Anchored {
-                        self.state
-                            .config
-                            .anchored_position
-                            .map(|p| (p[0], p[1]))
-                            .unwrap_or_else(|| anchored_anchor(self.anchor))
-                    } else {
-                        self.state
-                            .config
-                            .position
-                            .map(|p| (p[0], p[1]))
-                            .unwrap_or_else(|| default_anchor(self.scale))
-                    };
+                    self.state
+                        .config
+                        .set_position(self.state.config.dock_mode, [self.anchor.0, self.anchor.1]);
+                    self.anchor = self
+                        .state
+                        .config
+                        .position_for(mode)
+                        .map(|p| (p[0], p[1]))
+                        .unwrap_or_else(|| {
+                            if mode.is_attached() {
+                                anchored_anchor(self.anchor)
+                            } else {
+                                default_anchor(self.scale)
+                            }
+                        });
                     self.state.config.dock_mode = mode;
                     self.clamp_position();
                     if self.surface_visible() {
@@ -2087,9 +2196,11 @@ impl App {
             }
             Action::ResetPosition => {
                 self.dock_animation = None;
-                if self.state.config.dock_mode == crate::storage::DockMode::Anchored {
+                if self.state.config.dock_mode.is_attached() {
                     self.anchor = anchored_anchor(self.anchor);
-                    self.state.config.anchored_position = Some([self.anchor.0, self.anchor.1]);
+                    self.state
+                        .config
+                        .set_position(self.state.config.dock_mode, [self.anchor.0, self.anchor.1]);
                 } else {
                     self.anchor = default_anchor(self.scale);
                     self.state.config.position = None;
@@ -2320,8 +2431,10 @@ impl App {
         if let Some(spring) = self.animation {
             let (size, done) = spring.size(now_ms());
             self.size = (
-                size.0.clamp(ui::COMPACT_WIDTH - 24, ui::MEDIA_WIDTH + 24),
-                size.1.clamp(ui::COMPACT_HEIGHT - 24, ui::HEIGHT + 24),
+                size.0
+                    .clamp(ui::compact_size(&self.state).0 - 24, ui::MEDIA_WIDTH + 24),
+                size.1
+                    .clamp(ui::compact_size(&self.state).1 - 24, ui::HEIGHT + 24),
             );
             if done {
                 self.size = self.target;
@@ -2573,6 +2686,10 @@ impl App {
                 self.test_click(420, 30);
             }
             6 => {
+                self.design_checks.insert(
+                    "scheduled_water_reminder_starts_its_sound",
+                    self.test_water_sounds > 0,
+                );
                 self.state.notices.clear();
                 self.state.expanded = true;
                 self.state.tab = Tab::Timer;
@@ -2970,6 +3087,17 @@ impl App {
                 self.layout(false);
                 self.paint_now();
                 self.state.media.playing = false;
+                self.state.media.available = true;
+                self.state.timer.reset();
+                self.design_checks.insert(
+                    "paused_source_keeps_the_compact_music_card",
+                    !self.state.idle(),
+                );
+                self.state.media.available = false;
+                self.design_checks.insert(
+                    "idle_eyes_return_when_the_source_is_gone",
+                    self.state.idle(),
+                );
                 self.state.timer.reset();
                 let b = self.body_rect();
                 let outside = [b[0] + b[2] / 2.0, b[1] + b[3] + 80.0 * self.scale];
@@ -3450,14 +3578,14 @@ impl App {
                 );
                 self.action(Action::TimerToggle);
                 self.action(Action::TimerEdit(crate::timer::Part::Seconds));
-                self.timer_char('9' as u32);
-                self.timer_char(27);
+                self.numeric_char('9' as u32);
+                self.numeric_char(27);
                 self.design_checks.insert(
                     "timer_escape_preserves_duration",
                     self.state.timer.duration_ms == 150_000,
                 );
                 self.action(Action::TimerEdit(crate::timer::Part::Minutes));
-                self.timer_char('3' as u32);
+                self.numeric_char('3' as u32);
                 self.end_edit();
                 self.action(Action::TimerEdit(crate::timer::Part::Seconds));
                 self.test_type("75");
@@ -3520,7 +3648,282 @@ impl App {
                         && self.state.config.dock_mode == crate::storage::DockMode::Floating,
                 );
             }
-            73.. => unsafe {
+            73 => {
+                if let Some(hit) = self
+                    .hits
+                    .iter()
+                    .find(|h| h.action == Action::Dock(crate::storage::DockMode::Notch))
+                {
+                    let r = hit.rect;
+                    self.test_click(r[0] + r[2] / 2, r[1] + r[3] / 2);
+                }
+            }
+            74 => {
+                self.design_checks.insert(
+                    "notch_selected_by_native_click_and_saved",
+                    self.state.config.dock_mode == crate::storage::DockMode::Notch
+                        && self.state.store.load().0.dock_mode == crate::storage::DockMode::Notch,
+                );
+                self.design_checks.insert(
+                    "notch_attached_expanded_geometry",
+                    self.dock_animation.is_none()
+                        && self.size == (ui::WIDTH + 24, ui::HEIGHT)
+                        && self.anchor.1 == anchored_anchor(self.anchor).1,
+                );
+                self.action(Action::Collapse);
+            }
+            75 => {
+                let shape = self.canvas.as_ref().is_some_and(|c| {
+                    c.hit_test(c.width / 2, (20.0 * self.scale) as i32)
+                        && !c.hit_test(
+                            ((ui::HALO + 20) as f32 * self.scale) as i32,
+                            (30.0 * self.scale) as i32,
+                        )
+                });
+                self.design_checks.insert(
+                    "notch_compact_shape_and_transparent_shoulders",
+                    self.size
+                        == (
+                            ui::compact_size(&self.state).0 + 24,
+                            ui::compact_size(&self.state).1,
+                        )
+                        && shape,
+                );
+                self.test_click(112, 20);
+            }
+            76 => {
+                self.design_checks.insert(
+                    "notch_expands_on_native_click",
+                    self.state.expanded && self.size.1 > ui::compact_size(&self.state).1,
+                );
+                self.action(Action::Select(Tab::Settings));
+                self.action(Action::SettingsPage(0));
+                self.action(Action::Dock(crate::storage::DockMode::Floating));
+            }
+            77 => {
+                self.design_checks.insert(
+                    "notch_switch_back_restores_floating_position",
+                    self.dock_animation.is_none()
+                        && self.state.config.dock_mode == crate::storage::DockMode::Floating
+                        && self
+                            .state
+                            .config
+                            .position_for(crate::storage::DockMode::Floating)
+                            == Some([self.anchor.0, self.anchor.1])
+                        && self.state.store.load().0.notch_position.is_some(),
+                );
+            }
+            78 => {
+                self.action(Action::Select(Tab::Water));
+                self.layout(false);
+                self.paint_now();
+                self.test_click(355, 362);
+                self.test_type("30");
+            }
+            79 => {
+                self.design_checks.insert(
+                    "water_interval_native_click_starts_keyboard_input",
+                    self.state.editing == Some(EditField::WaterInterval)
+                        && self.state.edit_text == "30",
+                );
+                self.numeric_char(13);
+            }
+            80 => {
+                self.design_checks.insert(
+                    "water_interval_enter_saves_and_reschedules",
+                    self.state.config.water.interval_minutes == 30
+                        && self.state.store.load().0.water.interval_minutes == 30
+                        && self.state.editing.is_none()
+                        && (1_797_000..=1_800_000)
+                            .contains(&self.state.water.next_due.saturating_sub(now_ms())),
+                );
+                self.action(Action::WaterIntervalEdit);
+                self.numeric_char('6' as u32);
+                self.numeric_char('0' as u32);
+                self.numeric_char(27);
+            }
+            81 => {
+                self.design_checks.insert(
+                    "water_interval_escape_keeps_previous_value",
+                    self.state.config.water.interval_minutes == 30 && self.state.editing.is_none(),
+                );
+                self.action(Action::WaterIntervalEdit);
+                self.test_type("99999");
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.hwnd),
+                        WM_ACTIVATE,
+                        WPARAM(WA_INACTIVE as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+            82 => {
+                self.design_checks.insert(
+                    "water_interval_blur_commits_and_clamps",
+                    self.state.config.water.interval_minutes == 240
+                        && self.state.store.load().0.water.interval_minutes == 240
+                        && self.state.editing.is_none(),
+                );
+                self.action(Action::WaterIntervalEdit);
+                self.numeric_char('2' as u32);
+                self.numeric_char('x' as u32);
+                self.numeric_char('5' as u32);
+                self.action(Action::WaterSchedule);
+            }
+            83 => {
+                self.design_checks.insert(
+                    "water_interval_ignores_letters_and_commits_before_navigation",
+                    self.state.config.water.interval_minutes == 25
+                        && self.state.store.load().0.water.interval_minutes == 25
+                        && self.state.water_schedule
+                        && self.state.editing.is_none(),
+                );
+                self.action(Action::Select(Tab::Settings));
+            }
+            84 => {
+                self.state.notices.clear();
+                self.state.config.alarm_sound = true;
+                self.test_water_sounds = 0;
+                self.set_fullscreen_hidden(true);
+                self.notify("Time for a sip", "Visibility fixture", Tab::Water);
+                self.state.notice_until = now_ms().saturating_sub(1);
+                self.tick();
+                self.design_checks.insert(
+                    "hidden_reminder_does_not_expire_before_it_can_be_seen",
+                    !self.state.notices.is_empty(),
+                );
+                self.design_checks.insert(
+                    "hidden_water_reminder_stays_silent",
+                    self.test_water_sounds == 0,
+                );
+            }
+            85 => {
+                self.set_fullscreen_hidden(false);
+                self.design_checks.insert(
+                    "returning_reminder_gets_a_full_display_duration",
+                    !self.state.notices.is_empty() && self.state.notice_until > now_ms() + 2000,
+                );
+                self.design_checks.insert(
+                    "returning_water_reminder_starts_its_sound",
+                    self.test_water_sounds == 1,
+                );
+                self.sync_visibility();
+                self.layout(false);
+                self.design_checks.insert(
+                    "water_sound_does_not_repeat_on_redraw_or_visibility_sync",
+                    self.test_water_sounds == 1,
+                );
+            }
+            86 => {
+                self.paint_now();
+                if let Some(canvas) = &self.canvas {
+                    let _ = canvas.save_bmp(&folder.join("deferred-water-notice.bmp"));
+                }
+                self.state.notices.clear();
+                self.state.config.alarm_sound = false;
+                self.notify("Time for a sip", "Muted sound fixture", Tab::Water);
+                self.layout(false);
+                self.design_checks.insert(
+                    "water_reminder_respects_alert_sound_toggle",
+                    self.test_water_sounds == 1,
+                );
+                self.state.notices.clear();
+                self.layout(false);
+            }
+            87 => {
+                self.test_lyrics_media = Some(self.state.media.clone());
+                self.state.media = crate::media::MediaSnapshot {
+                    available: true,
+                    source: "Spotify".into(),
+                    title: "Local lyrics fixture".into(),
+                    artist: "Preview artist".into(),
+                    duration_ms: 180_000,
+                    ..Default::default()
+                };
+                self.state.lyrics.key = TrackKey::from_media(&self.state.media);
+                self.state.lyrics.status = LyricsStatus::Unavailable;
+                self.state.expanded = true;
+                self.state.tab = Tab::Media;
+                self.state.show_lyrics = true;
+                let key = self.state.lyrics.key.clone().unwrap();
+                self.bus.send(Event::SpotifyLyrics(
+                    key.clone(),
+                    Some(crate::media::spotify_lyrics::LiveLyrics {
+                        key,
+                        lines: Arc::new(vec![
+                            "The first local preview line".into(),
+                            "The next line follows Spotify".into(),
+                            "No invented timestamps".into(),
+                        ]),
+                        active: 0,
+                        observed_at: now_ms(),
+                    }),
+                ));
+                self.events();
+                self.layout(false);
+                self.paint_now();
+                self.design_checks.insert(
+                    "spotify_fallback_arrives_through_worker_event_without_lrc_clock",
+                    self.state
+                        .lyrics
+                        .current_line(&self.state.media, now_ms(), 0)
+                        == Some("The first local preview line"),
+                );
+                if let Some(canvas) = &self.canvas {
+                    let _ = canvas.save_bmp(&folder.join("spotify-local-lyrics.bmp"));
+                }
+            }
+            88 => {
+                let mut live = self.state.lyrics.live.clone().unwrap();
+                live.active = 1;
+                live.observed_at = now_ms();
+                self.bus
+                    .send(Event::SpotifyLyrics(live.key.clone(), Some(live)));
+                self.events();
+                self.design_checks.insert(
+                    "spotify_highlight_updates_lyric_epoch_and_compact_line",
+                    self.content_epoch(now_ms())[3] == 2
+                        && self
+                            .state
+                            .lyrics
+                            .current_line(&self.state.media, now_ms(), 0)
+                            == Some("The next line follows Spotify"),
+                );
+                self.state.expanded = false;
+                self.layout(false);
+                self.paint_now();
+                if let Some(canvas) = &self.canvas {
+                    let _ = canvas.save_bmp(&folder.join("spotify-local-compact.bmp"));
+                }
+            }
+            89 => {
+                let mut stale = self.state.lyrics.live.clone().unwrap();
+                stale.key.title = "Different song".into();
+                self.bus
+                    .send(Event::SpotifyLyrics(stale.key.clone(), Some(stale)));
+                self.events();
+                self.design_checks.insert(
+                    "spotify_stale_track_event_is_ignored",
+                    self.state
+                        .lyrics
+                        .current_line(&self.state.media, now_ms(), 0)
+                        == Some("The next line follows Spotify"),
+                );
+                self.state.media.title = "A different fixture".into();
+                self.refresh_lyrics(false);
+                self.design_checks.insert(
+                    "spotify_fallback_clears_on_track_change",
+                    self.state.lyrics.live.is_none(),
+                );
+                if let Some(media) = self.test_lyrics_media.take() {
+                    self.state.media = media;
+                }
+                self.state.show_lyrics = false;
+                self.refresh_lyrics(false);
+                self.layout(false);
+            }
+            90.. => unsafe {
                 let ex = WINDOW_EX_STYLE(GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32);
                 let report = serde_json::json!({
                     "layered":ex.contains(WS_EX_LAYERED),
@@ -3771,11 +4174,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 app.note_char(wp.0 as u32);
                 LRESULT(0)
             }
-            WM_CHAR if matches!(app.state.editing, Some(EditField::Timer(_))) => {
-                app.timer_char(wp.0 as u32);
+            WM_CHAR if app.state.editing.is_some_and(EditField::numeric) => {
+                app.numeric_char(wp.0 as u32);
                 LRESULT(0)
             }
-            WM_KEYDOWN if matches!(app.state.editing, Some(EditField::Timer(_))) => {
+            WM_KEYDOWN if app.state.editing.is_some_and(EditField::numeric) => {
                 if wp.0 as u16 == VK_DELETE.0 && app.state.edit_select_all {
                     app.state.edit_text.clear();
                     app.state.edit_select_all = false;
@@ -3989,7 +4392,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if action.is_some()
                     && let Ok(cursor) = LoadCursorW(
                         None,
-                        if matches!(action, Some(Action::NoteEdit | Action::TimerEdit(_))) {
+                        if matches!(
+                            action,
+                            Some(
+                                Action::NoteEdit | Action::TimerEdit(_) | Action::WaterIntervalEdit
+                            )
+                        ) {
                             IDC_IBEAM
                         } else {
                             IDC_HAND
@@ -4046,7 +4454,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     (r.left + r.right) / 2,
                     r.top + (ui::top_inset(&app.state) as f32 * app.scale).round() as i32,
                 );
-                if app.state.config.dock_mode == crate::storage::DockMode::Anchored {
+                if app.state.config.dock_mode.is_attached() {
                     let top = app.fitted_anchor(app.size).1;
                     let height = r.bottom - r.top;
                     r.top = top;
@@ -4071,6 +4479,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                app.media.recover();
                 app.clamp_position();
                 app.fullscreen_tick();
                 app.schedule();
@@ -4078,6 +4487,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_POWERBROADCAST | WM_TIMECHANGE => {
+                app.media.recover();
                 app.fullscreen_tick();
                 app.tick();
                 app.paint();

@@ -9,7 +9,7 @@ A native Rust desktop companion for music, lyrics, weather, timers and quick not
 ![License](https://img.shields.io/badge/License-MIT-47A248)
 [![Windows build](https://github.com/kkornelius/Dynamic-Island-For-Windows/actions/workflows/ci.yml/badge.svg)](https://github.com/kkornelius/Dynamic-Island-For-Windows/actions/workflows/ci.yml)
 
-**[Download portable EXE](https://github.com/kkornelius/Dynamic-Island-For-Windows/releases/download/v0.7.3-beta.1/DynamicIslandForWindows-0.7.3-beta.1-windows-x64.exe)** · [Portable ZIP](https://github.com/kkornelius/Dynamic-Island-For-Windows/releases/download/v0.7.3-beta.1/DynamicIslandForWindows-0.7.3-beta.1-windows-x64.zip) · [Releases](https://github.com/kkornelius/Dynamic-Island-For-Windows/releases) · [Report a bug](https://github.com/kkornelius/Dynamic-Island-For-Windows/issues/new/choose)
+**[Download v0.7.4-preview.9 portable EXE](https://github.com/kkornelius/Dynamic-Island-For-Windows/releases/tag/v0.7.4-preview.9)** · [Portable ZIP and checksums](https://github.com/kkornelius/Dynamic-Island-For-Windows/releases/tag/v0.7.4-preview.9) · [All releases](https://github.com/kkornelius/Dynamic-Island-For-Windows/releases) · [Report a bug](https://github.com/kkornelius/Dynamic-Island-For-Windows/issues/new/choose)
 
 <img src="docs/media/overview.png" alt="Compact island and expanded player with timed lyrics" width="1040">
 
@@ -23,7 +23,7 @@ A native Rust desktop companion for music, lyrics, weather, timers and quick not
 
 ## Features
 
-**New in v0.7.3-beta.1:** smoother spring transitions, animated floating/anchored switching, type-to-set timer values, sharper icons, browser music improvements and alerts contained in the capsule. [Full changelog](CHANGELOG.md).
+**Latest preview · v0.7.4-preview.9:** improved media-session recovery, browser music and lyrics, paused-player controls, timer/water reminders and capsule interactions. [Full changelog](CHANGELOG.md).
 
 | Feature | Details |
 |---|---|
@@ -112,6 +112,7 @@ Notes/preferences are local; Notes are plaintext. Audio levels are processed in 
 - Metadata, artwork and controls depend on Windows media-session support.
 - Lyrics availability is separate from Spotify's catalog; some tracks have no timed result.
 - YouTube music videos can have intros, edits or a different recording. Timed lyrics require a compatible result; plain-only results remain in the expanded lyrics panel. Browser player cross-checking depends on supported accessibility controls.
+- Spotify lyrics can mirror the currently highlighted line when its lyrics panel is available to Windows accessibility. Spotify stops exposing the active-line highlight while minimized, so line-by-line updates pause until its panel is accessible again; the portable app does not modify Spotify.
 - Bluetooth notices depend on drivers; battery values are not invented.
 - Timers stop when the app exits. Water check-ins do not measure intake.
 - Full screen-reader support and keyboard navigation of every control are not implemented.

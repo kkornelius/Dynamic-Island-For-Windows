@@ -26,6 +26,32 @@ pub struct TrackKey {
     pub web: bool,
 }
 impl TrackKey {
+    /// Browsers alternate between integer-second UI controls and millisecond
+    /// SMTC durations. Keep an established lookup through those small changes
+    /// or a temporarily missing duration, but upgrade an unknown duration.
+    pub fn can_reuse(&self, next: &Self) -> bool {
+        if self == next {
+            return true;
+        }
+        if !self.web
+            || !next.web
+            || (self.seconds == 0 && next.seconds != 0)
+            || (next.seconds != 0 && self.seconds.abs_diff(next.seconds) > 2)
+        {
+            return false;
+        }
+        if self.title == next.title && self.artist == next.artist {
+            return true;
+        }
+        let previous = lookup_keys(self);
+        let current = lookup_keys(next);
+        previous.iter().any(|a| {
+            current.iter().any(|b| {
+                normalize(&a.title) == normalize(&b.title)
+                    && normalize(&a.artist) == normalize(&b.artist)
+            })
+        })
+    }
     pub fn from_media(m: &MediaSnapshot) -> Option<Self> {
         if !m.available || m.title.trim().is_empty() || (m.artist.trim().is_empty() && !m.browser())
         {
@@ -219,6 +245,7 @@ pub struct LyricsState {
     pub key: Option<TrackKey>,
     pub status: Status,
     pub scroll: usize,
+    pub live: Option<super::spotify_lyrics::LiveLyrics>,
 }
 impl Default for LyricsState {
     fn default() -> Self {
@@ -226,10 +253,30 @@ impl Default for LyricsState {
             key: None,
             status: Status::Empty,
             scroll: 0,
+            live: None,
         }
     }
 }
 impl LyricsState {
+    pub fn live_for(
+        &self,
+        media: &MediaSnapshot,
+        now: u64,
+    ) -> Option<&super::spotify_lyrics::LiveLyrics> {
+        if self.document().is_some_and(|doc| !doc.lines.is_empty()) {
+            return None;
+        }
+        self.live.as_ref().filter(|live| live.matches(media, now))
+    }
+    pub fn active_index(&self, media: &MediaSnapshot, now: u64, offset: i32) -> Option<usize> {
+        if let Some(live) = self.live_for(media, now) {
+            return Some(live.active);
+        }
+        media
+            .timeline_available
+            .then(|| self.document()?.active(self.position(media, now, offset)))
+            .flatten()
+    }
     pub fn document(&self) -> Option<&Document> {
         if let Status::Ready(d) = &self.status {
             Some(d)
@@ -241,6 +288,9 @@ impl LyricsState {
         media.position(now).saturating_add_signed(offset as i64)
     }
     pub fn current_line(&self, media: &MediaSnapshot, now: u64, offset: i32) -> Option<&str> {
+        if let Some(live) = self.live_for(media, now) {
+            return live.lines.get(live.active).map(String::as_str);
+        }
         if !media.timeline_available {
             return None;
         }
@@ -1321,5 +1371,33 @@ mod tests {
         let first = TrackKey::from_media(&a);
         a.title = "Second track".into();
         assert_ne!(first, TrackKey::from_media(&a));
+    }
+    #[test]
+    fn browser_lookup_survives_duration_rounding_and_temporary_missing_duration() {
+        let a = TrackKey {
+            title: "Fixture Artist - Fixture Song (Official Video)".into(),
+            artist: "FixtureArtistVEVO".into(),
+            album: String::new(),
+            seconds: 257,
+            web: true,
+        };
+        let mut b = a.clone();
+        b.seconds = 256;
+        assert!(a.can_reuse(&b));
+        b.seconds = 0;
+        assert!(a.can_reuse(&b));
+        assert!(!b.can_reuse(&a));
+        b.seconds = 257;
+        b.title = "Fixture Song".into();
+        b.artist = "Fixture Artist".into();
+        assert!(a.can_reuse(&b));
+        b.seconds = 240;
+        assert!(!a.can_reuse(&b));
+        b.seconds = 257;
+        b.title = "Fixture Song (Live)".into();
+        assert!(!a.can_reuse(&b));
+        b = a.clone();
+        b.title = "Other song".into();
+        assert!(!a.can_reuse(&b));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-island-for-windows"
-version = "0.7.3-beta.1"
+version = "0.7.4-preview.9"
 edition = "2024"
 description = "A small, local-first Dynamic Island companion for Windows"
 license = "MIT"

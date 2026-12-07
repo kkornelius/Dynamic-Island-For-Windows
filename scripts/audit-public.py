@@ -27,7 +27,7 @@ MEDIA = {f'docs/media/{name}' for name in (
 )}
 ASSETS = {
     'assets/fonts/Inter.ttf', 'assets/fonts/OFL.txt',
-    'assets/sounds/water-gulp.wav', 'assets/sounds/README.md',
+    'assets/sounds/water-gulp.wav', 'assets/sounds/water-reminder.wav', 'assets/sounds/README.md',
     'assets/licenses/NOTICES.txt',
     'assets/icons8/README.md', 'assets/icons8/manifest.json',
 }

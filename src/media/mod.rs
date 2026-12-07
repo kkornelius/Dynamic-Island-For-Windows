@@ -3,6 +3,7 @@ pub mod levels;
 pub mod lyrics;
 pub mod pulse;
 pub mod sessions;
+pub mod spotify_lyrics;
 pub mod visualizer;
 
 #[derive(Clone)]

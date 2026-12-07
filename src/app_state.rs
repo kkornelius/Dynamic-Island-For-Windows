@@ -53,6 +53,7 @@ pub enum Action {
     Preset(u64),
     Duration(i32),
     TimerEdit(crate::timer::Part),
+    WaterIntervalEdit,
     WaterConfirm,
     WaterSnooze,
     WaterToggle,
@@ -86,6 +87,16 @@ pub struct Notice {
     pub detail: String,
     pub tab: Tab,
     pub device: Option<crate::bluetooth::DeviceKind>,
+    pub sound_pending: bool,
+}
+impl Notice {
+    pub fn take_water_sound(&mut self, visible: bool, enabled: bool) -> bool {
+        if !visible || !self.sound_pending {
+            return false;
+        }
+        self.sound_pending = false;
+        self.tab == Tab::Water && enabled
+    }
 }
 pub struct State {
     pub startup: crate::startup::Status,
@@ -112,6 +123,7 @@ pub struct State {
     pub water_schedule: bool,
     pub notices: VecDeque<Notice>,
     pub notice_until: u64,
+    notice_waiting_visibility: bool,
     pub visible: bool,
     pub hover: Option<Action>,
     pub interaction: crate::interaction::Interaction,
@@ -154,6 +166,7 @@ impl State {
             water_schedule: false,
             notices: VecDeque::new(),
             notice_until: 0,
+            notice_waiting_visibility: false,
             visible: true,
             hover: None,
             interaction: Default::default(),
@@ -164,7 +177,7 @@ impl State {
     pub fn idle(&self) -> bool {
         !self.expanded
             && self.notices.is_empty()
-            && !self.media.playing
+            && !self.media.available
             && !matches!(
                 self.timer.status,
                 crate::timer::Status::Running | crate::timer::Status::Paused
@@ -192,18 +205,84 @@ impl State {
         }
         if self.notices.is_empty() {
             self.notice_until = now + self.config.notification_seconds as u64 * 1000;
+            self.notice_waiting_visibility = false;
         }
         self.notices.push_back(notice);
     }
     pub fn dismiss_notice(&mut self, now: u64) {
         self.notices.pop_front();
         self.notice_until = now + self.config.notification_seconds as u64 * 1000;
+        self.notice_waiting_visibility = false;
+    }
+    pub fn advance_notices(&mut self, now: u64, visible: bool) -> bool {
+        if self.notices.is_empty() {
+            self.notice_waiting_visibility = false;
+            return false;
+        }
+        if !visible {
+            self.notice_waiting_visibility = true;
+            return false;
+        }
+        let resumed = self.notice_waiting_visibility;
+        if resumed {
+            self.notice_until = now + self.config.notification_seconds as u64 * 1000;
+            self.notice_waiting_visibility = false;
+        }
+        if now >= self.notice_until {
+            self.dismiss_notice(now);
+        }
+        resumed
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditField {
     Timer(crate::timer::Part),
+    WaterInterval,
     Note,
     City,
     Stroke,
+}
+impl EditField {
+    pub fn numeric(self) -> bool {
+        matches!(self, Self::Timer(_) | Self::WaterInterval)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(tab: Tab) -> Notice {
+        Notice {
+            title: "Test".into(),
+            detail: String::new(),
+            tab,
+            device: None,
+            sound_pending: true,
+        }
+    }
+
+    #[test]
+    fn water_sound_waits_for_visibility_and_plays_only_once() {
+        let mut notice = notice(Tab::Water);
+        assert!(!notice.take_water_sound(false, true));
+        assert!(notice.take_water_sound(true, true));
+        assert!(!notice.take_water_sound(true, true));
+        assert!(!notice.take_water_sound(false, true));
+        assert!(!notice.take_water_sound(true, true));
+    }
+
+    #[test]
+    fn muted_notice_does_not_play_later_when_unmuted() {
+        let mut notice = notice(Tab::Water);
+        assert!(!notice.take_water_sound(true, false));
+        assert!(!notice.take_water_sound(true, true));
+    }
+
+    #[test]
+    fn water_chime_does_not_replace_other_notification_sounds() {
+        for tab in [Tab::Timer, Tab::Media] {
+            assert!(!notice(tab).take_water_sound(true, true));
+        }
+    }
 }

@@ -7,7 +7,7 @@ use crate::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -28,43 +28,93 @@ pub enum Command {
 }
 pub struct MediaWorker {
     pub tx: SyncSender<Command>,
+    recover: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    spotify_lyrics: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+}
+#[derive(Clone)]
+struct Updates {
+    tx: SyncSender<Command>,
+    metadata: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+}
+#[derive(Default)]
+struct RecoveryGrace {
+    confirmed: Option<(MediaSnapshot, u64)>,
+}
+impl RecoveryGrace {
+    fn confirm(&mut self, snapshot: &MediaSnapshot, now: u64) {
+        self.confirmed = snapshot.available.then(|| (snapshot.clone(), now));
+    }
+    fn interrupted(&self, now: u64) -> MediaSnapshot {
+        let Some((previous, at)) = self
+            .confirmed
+            .as_ref()
+            .filter(|(_, at)| now.saturating_sub(*at) <= 2500)
+        else {
+            return MediaSnapshot::default();
+        };
+        let mut held = previous.clone();
+        held.position_ms = previous.position(now.min(at.saturating_add(2500)));
+        held.sampled_at_ms = now;
+        held.playback_rate = 0.0;
+        held
+    }
+}
+impl Updates {
+    fn signal(&self, metadata: bool) {
+        if metadata {
+            self.metadata.store(true, Ordering::Release);
+        }
+        if !self.pending.swap(true, Ordering::AcqRel)
+            && self.tx.try_send(Command::StateChanged).is_err()
+        {
+            self.pending.store(false, Ordering::Release);
+        }
+    }
 }
 impl MediaWorker {
     pub fn start(bus: Bus, stop: Arc<AtomicBool>) -> Self {
         let (tx, rx) = mpsc::sync_channel(16);
-        let callback_tx = tx.clone();
+        let updates = Updates {
+            tx: tx.clone(),
+            metadata: Arc::new(AtomicBool::new(true)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        let recover = Arc::new(AtomicBool::new(false));
+        let reconnect = recover.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+        let connected = generation.clone();
+        let spotify_lyrics = Arc::new(AtomicBool::new(false));
+        let read_spotify_lyrics = spotify_lyrics.clone();
         let join = thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let _apartment = Apartment::new()?;
-                let manager = wait_operation!(
-                    GlobalSystemMediaTransportControlsSessionManager::RequestAsync(),
-                    stop
-                )?;
-                let tx1 = callback_tx.clone();
-                let current_token =
-                    manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                        let _ = tx1.try_send(Command::Refresh);
-                        Ok(())
-                    }))?;
-                let tx2 = callback_tx.clone();
-                let sessions_token =
-                    manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                        let _ = tx2.try_send(Command::Refresh);
-                        Ok(())
-                    }))?;
-                let mut watched: Option<Watched> = None;
-                let mut transport_watchers: Vec<TransportWatch> = Vec::new();
+                let mut connection: Option<Connection> = None;
                 let mut latest = MediaSnapshot::default();
+                let mut grace = RecoveryGrace::default();
                 let mut browser = super::browser::Reader::new().ok();
-                let _ = callback_tx.try_send(Command::Refresh);
+                let mut last_error = None;
+                let mut spotify_reader = None;
+                let mut live_lyrics: Option<super::spotify_lyrics::LiveLyrics> = None;
+                let mut live_emitted = std::time::Instant::now();
+                updates.signal(true);
                 while !stop.load(Ordering::Relaxed) {
-                    let received = if latest.browser() {
-                        rx.recv_timeout(std::time::Duration::from_millis(400))
-                    } else {
-                        rx.recv()
-                            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
-                    };
+                    // Native sources also need a heartbeat: games/service
+                    // transitions can lose SMTC callbacks without closing COM.
+                    let received = rx.recv_timeout(std::time::Duration::from_millis(
+                        if latest.spotify()
+                            && latest.playing
+                            && read_spotify_lyrics.load(Ordering::Relaxed)
+                        {
+                            300
+                        } else if latest.browser() && latest.playing {
+                            400
+                        } else {
+                            1000
+                        },
+                    ));
                     let command = match received {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Command::StateChanged,
@@ -73,70 +123,135 @@ impl MediaWorker {
                     if matches!(command, Command::Stop) {
                         break;
                     }
-                    if matches!(command, Command::Refresh) {
-                        sync_transport_watchers(&manager, &mut transport_watchers, &callback_tx);
+                    if matches!(command, Command::StateChanged) {
+                        updates.pending.store(false, Ordering::Release);
                     }
-                    let current = if matches!(command, Command::Playback(_)) {
-                        watched.as_ref().map(|w| w.session.clone())
-                    } else {
-                        preferred_session(&manager)
-                    };
-                    let changed = current.as_ref().map(Interface::as_raw)
-                        != watched.as_ref().map(|s| s.session.as_raw());
-                    if changed {
-                        latest = MediaSnapshot::default();
-                        watched = None;
-                        if let Some(session) = current {
-                            match Watched::new(session, callback_tx.clone()) {
-                                Ok(w) => watched = Some(w),
-                                Err(_) => bus.send(Event::Error(
-                                    "Could not subscribe to this media session.".into(),
-                                )),
-                            }
+                    if reconnect.swap(false, Ordering::AcqRel) {
+                        connection = None;
+                    }
+                    let metadata = updates.metadata.swap(false, Ordering::AcqRel)
+                        || matches!(command, Command::Refresh);
+                    let rebinding = connection.is_none();
+                    let mut dispatched = false;
+                    let update = (|| -> Result<MediaSnapshot> {
+                        if connection.is_none() {
+                            connection = Some(Connection::new(&updates, &stop)?);
                         }
-                    }
-                    if let Some(w) = watched.as_ref() {
+                        let active = connection.as_mut().unwrap();
+                        // Resolve the current playing source BEFORE dispatching
+                        // a click, including when the previous session vanished.
+                        let mut snapshot = active.poll(metadata, &updates, &stop)?;
                         if let Command::Playback(action) = command
-                            && let Err(_) = control(&w.session, action, &stop)
-                        {
-                            bus.send(Event::Error(
-                                "The media source did not accept that control.".into(),
-                            ));
-                        }
-                        // Timeline/playback events never re-open or decode artwork.
-                        let update = if !latest.available || matches!(command, Command::Refresh) {
-                            snapshot(&w.session, &stop)
-                        } else {
-                            refresh_state(&w.session, &mut latest).map(|_| latest.clone())
-                        };
-                        match update {
-                            Ok(mut snapshot) => {
-                                if let Some(browser) = &mut browser {
-                                    browser.refresh(&mut snapshot);
+                            && let Some(watched) = &active.watched
+                            && match action {
+                                Playback::Toggle => {
+                                    if snapshot.playing {
+                                        snapshot.can_pause
+                                    } else {
+                                        snapshot.can_play
+                                    }
                                 }
-                                latest = snapshot;
-                                bus.send(Event::Media(latest.clone()));
+                                Playback::Next => snapshot.can_next,
+                                Playback::Previous => snapshot.can_previous,
                             }
-                            Err(_) => {
-                                latest = MediaSnapshot::default();
-                                bus.send(Event::Media(latest.clone()));
+                        {
+                            dispatched = true;
+                            control(&watched.session, action, &stop)?;
+                            snapshot = active.poll(
+                                matches!(action, Playback::Next | Playback::Previous),
+                                &updates,
+                                &stop,
+                            )?;
+                        }
+                        Ok(snapshot)
+                    })();
+                    let succeeded = update.is_ok();
+                    let mut snapshot = match update {
+                        Ok(snapshot) => {
+                            if rebinding {
+                                connected.fetch_add(1, Ordering::AcqRel);
+                            }
+                            last_error = None;
+                            snapshot
+                        }
+                        Err(error) => {
+                            connection = None;
+                            // Rebind next heartbeat. Never retry an uncertain
+                            // toggle: a timed-out command may already have run.
+                            if last_error != Some(error.code()) {
+                                bus.send(Event::Diagnostic(format!(
+                                    "Reconnecting Windows media: {}",
+                                    error.code()
+                                )));
+                                last_error = Some(error.code());
+                            }
+                            grace.interrupted(crate::platform::now_ms())
+                        }
+                    };
+                    if let Some(browser) = &mut browser {
+                        browser.refresh(&mut snapshot);
+                        if !dispatched
+                            && matches!(command, Command::Playback(Playback::Toggle))
+                            && snapshot.available
+                            && snapshot.browser()
+                        {
+                            match browser.set_playing(!latest.playing) {
+                                Ok(()) => browser.refresh(&mut snapshot),
+                                Err(error) => bus.send(Event::Diagnostic(format!(
+                                    "Browser transport unavailable: {}",
+                                    error.code()
+                                ))),
                             }
                         }
-                    } else {
-                        latest = MediaSnapshot::default();
-                        bus.send(Event::Media(MediaSnapshot::default()));
                     }
+                    if succeeded {
+                        grace.confirm(&snapshot, crate::platform::now_ms());
+                    }
+                    if (rebinding && connection.is_some()) || !same_snapshot(&latest, &snapshot) {
+                        bus.send(Event::Media(snapshot.clone()));
+                    }
+                    let observation = if read_spotify_lyrics.load(Ordering::Relaxed)
+                        && snapshot.spotify()
+                        && snapshot.available
+                    {
+                        if spotify_reader.is_none() {
+                            spotify_reader = super::spotify_lyrics::Reader::new().ok();
+                        }
+                        spotify_reader
+                            .as_mut()
+                            .and_then(|reader| reader.read(&snapshot))
+                    } else {
+                        spotify_reader = None;
+                        None
+                    };
+                    if let Some(observation) = observation {
+                        if live_lyrics
+                            .as_ref()
+                            .is_none_or(|previous| !previous.same_content(&observation))
+                            || live_emitted.elapsed() >= std::time::Duration::from_secs(1)
+                        {
+                            bus.send(Event::SpotifyLyrics(
+                                observation.key.clone(),
+                                Some(observation.clone()),
+                            ));
+                            live_emitted = std::time::Instant::now();
+                        }
+                        live_lyrics = Some(observation);
+                    } else if live_lyrics.as_ref().is_some_and(|previous| {
+                        !previous.matches(&snapshot, crate::platform::now_ms())
+                            || !read_spotify_lyrics.load(Ordering::Relaxed)
+                    }) {
+                        let previous = live_lyrics.take().unwrap();
+                        bus.send(Event::SpotifyLyrics(previous.key, None));
+                    }
+                    latest = snapshot;
                 }
-                drop(watched);
-                drop(transport_watchers);
-                let _ = manager.RemoveCurrentSessionChanged(current_token);
-                let _ = manager.RemoveSessionsChanged(sessions_token);
                 Ok(())
             })();
             if let Err(e) = result
                 && !stop.load(Ordering::Relaxed)
             {
-                bus.send(Event::Error(format!(
+                bus.send(Event::Diagnostic(format!(
                     "Windows media unavailable: {}",
                     e.code()
                 )));
@@ -144,7 +259,19 @@ impl MediaWorker {
         });
         Self {
             tx,
+            recover,
+            generation,
+            spotify_lyrics,
             join: Some(join),
+        }
+    }
+    pub fn recover(&self) {
+        self.recover.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Command::Refresh);
+    }
+    pub fn set_spotify_lyrics(&self, enabled: bool) {
+        if self.spotify_lyrics.swap(enabled, Ordering::AcqRel) != enabled {
+            let _ = self.tx.try_send(Command::StateChanged);
         }
     }
     pub fn shutdown(&mut self) {
@@ -154,23 +281,137 @@ impl MediaWorker {
         }
     }
 }
-fn choose_session(current: Option<usize>, playing: &[bool]) -> Option<usize> {
+struct Connection {
+    manager: GlobalSystemMediaTransportControlsSessionManager,
+    tokens: [i64; 2],
+    watched: Option<Watched>,
+    transports: Vec<TransportWatch>,
+    latest: MediaSnapshot,
+    metadata_at: std::time::Instant,
+}
+impl Connection {
+    fn new(updates: &Updates, stop: &AtomicBool) -> Result<Self> {
+        let manager = wait_operation!(
+            GlobalSystemMediaTransportControlsSessionManager::RequestAsync(),
+            stop
+        )?;
+        let mut connection = Self {
+            manager,
+            tokens: [0; 2],
+            watched: None,
+            transports: Vec::new(),
+            latest: MediaSnapshot::default(),
+            metadata_at: std::time::Instant::now(),
+        };
+        let current = updates.clone();
+        connection.tokens[0] =
+            connection
+                .manager
+                .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                    current.signal(true);
+                    Ok(())
+                }))?;
+        let sessions = updates.clone();
+        connection.tokens[1] =
+            connection
+                .manager
+                .SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                    sessions.signal(true);
+                    Ok(())
+                }))?;
+        Ok(connection)
+    }
+    fn poll(
+        &mut self,
+        metadata: bool,
+        updates: &Updates,
+        stop: &AtomicBool,
+    ) -> Result<MediaSnapshot> {
+        let metadata_due = self.metadata_at.elapsed() >= std::time::Duration::from_secs(2);
+        if metadata || metadata_due || self.watched.is_none() {
+            sync_transport_watchers(&self.manager, &mut self.transports, updates);
+        }
+        let current = resolve_session(
+            &self.manager,
+            self.watched.as_ref().map(|watched| &watched.session),
+        )?;
+        if current.as_ref().map(Interface::as_raw)
+            != self.watched.as_ref().map(|w| w.session.as_raw())
+        {
+            self.watched = None;
+            self.latest = MediaSnapshot::default();
+            if let Some(session) = current {
+                self.watched = Some(Watched::new(session, updates.clone())?);
+            }
+        }
+        if let Some(watched) = &self.watched {
+            if metadata || metadata_due || !self.latest.available {
+                self.latest =
+                    snapshot_cached(&watched.session, stop, Some(&self.latest), metadata)?;
+                self.metadata_at = std::time::Instant::now();
+            } else {
+                refresh_state(&watched.session, &mut self.latest)?;
+            }
+        } else {
+            self.latest = MediaSnapshot::default();
+            self.metadata_at = std::time::Instant::now();
+        }
+        Ok(self.latest.clone())
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.manager.RemoveCurrentSessionChanged(self.tokens[0]);
+        let _ = self.manager.RemoveSessionsChanged(self.tokens[1]);
+    }
+}
+fn same_snapshot(a: &MediaSnapshot, b: &MediaSnapshot) -> bool {
+    a.available == b.available
+        && a.title == b.title
+        && a.artist == b.artist
+        && a.album == b.album
+        && a.source == b.source
+        && a.playing == b.playing
+        && a.can_play == b.can_play
+        && a.can_pause == b.can_pause
+        && a.can_next == b.can_next
+        && a.can_previous == b.can_previous
+        && a.position_ms == b.position_ms
+        && a.duration_ms == b.duration_ms
+        && a.timeline_available == b.timeline_available
+        && a.playback_rate == b.playback_rate
+        && match (&a.artwork, &b.artwork) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+}
+fn choose_session(
+    current: Option<usize>,
+    previous: Option<usize>,
+    playing: &[bool],
+) -> Option<usize> {
     current
         .filter(|i| playing.get(*i) == Some(&true))
         .or_else(|| playing.iter().position(|p| *p))
+        .or(previous.filter(|i| *i < playing.len()))
         .or(current)
         .or_else(|| (!playing.is_empty()).then_some(0))
 }
 fn preferred_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
 ) -> Option<GlobalSystemMediaTransportControlsSession> {
+    resolve_session(manager, None).ok().flatten()
+}
+fn resolve_session(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    previous: Option<&GlobalSystemMediaTransportControlsSession>,
+) -> Result<Option<GlobalSystemMediaTransportControlsSession>> {
     let current = manager.GetCurrentSession().ok();
-    let Ok(sessions) = manager.GetSessions() else {
-        return current;
-    };
-    let candidates: Vec<_> = (0..sessions.Size().unwrap_or(0).min(24))
-        .filter_map(|i| sessions.GetAt(i).ok())
-        .collect();
+    let sessions = manager.GetSessions()?;
+    let candidates: Vec<_> = (0..sessions.Size()?.min(24))
+        .map(|i| sessions.GetAt(i))
+        .collect::<Result<_>>()?;
     let selected = current.as_ref().and_then(|current| {
         candidates
             .iter()
@@ -183,9 +424,14 @@ fn preferred_session(
                 == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         })
         .collect();
-    choose_session(selected, &playing)
-        .map(|i| candidates[i].clone())
-        .or(current)
+    // A current handle absent from the enumerated list can be a dead provider
+    // left behind by game/service teardown. Never fall back to that zombie.
+    let previous = previous.and_then(|previous| {
+        candidates
+            .iter()
+            .position(|candidate| candidate.as_raw() == previous.as_raw())
+    });
+    Ok(choose_session(selected, previous, &playing).map(|i| candidates[i].clone()))
 }
 struct TransportWatch {
     session: GlobalSystemMediaTransportControlsSession,
@@ -199,7 +445,7 @@ impl Drop for TransportWatch {
 fn sync_transport_watchers(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     watched: &mut Vec<TransportWatch>,
-    tx: &SyncSender<Command>,
+    updates: &Updates,
 ) {
     let Ok(sessions) = manager.GetSessions() else {
         return;
@@ -215,9 +461,9 @@ fn sync_transport_watchers(
         {
             continue;
         }
-        let tx = tx.clone();
+        let updates = updates.clone();
         if let Ok(token) = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = tx.try_send(Command::Refresh);
+            updates.signal(false);
             Ok(())
         })) {
             watched.push(TransportWatch { session, token });
@@ -229,32 +475,29 @@ struct Watched {
     tokens: [i64; 3],
 }
 impl Watched {
-    fn new(
-        session: GlobalSystemMediaTransportControlsSession,
-        tx: SyncSender<Command>,
-    ) -> Result<Self> {
+    fn new(session: GlobalSystemMediaTransportControlsSession, updates: Updates) -> Result<Self> {
         let mut watched = Self {
             session,
             tokens: [0; 3],
         };
-        let tx1 = tx.clone();
+        let metadata = updates.clone();
         watched.tokens[0] = watched
             .session
             .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = tx1.try_send(Command::Refresh);
+                metadata.signal(true);
                 Ok(())
             }))?;
-        let tx2 = tx.clone();
+        let state = updates.clone();
         watched.tokens[1] = watched
             .session
             .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = tx2.try_send(Command::StateChanged);
+                state.signal(false);
                 Ok(())
             }))?;
         watched.tokens[2] = watched
             .session
             .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = tx.try_send(Command::StateChanged);
+                updates.signal(false);
                 Ok(())
             }))?;
         Ok(watched)
@@ -305,7 +548,14 @@ fn snapshot(
     session: &GlobalSystemMediaTransportControlsSession,
     stop: &AtomicBool,
 ) -> Result<MediaSnapshot> {
-    let properties = wait_operation!(session.TryGetMediaPropertiesAsync(), stop)?;
+    snapshot_cached(session, stop, None, true)
+}
+fn snapshot_cached(
+    session: &GlobalSystemMediaTransportControlsSession,
+    stop: &AtomicBool,
+    previous: Option<&MediaSnapshot>,
+    refresh_artwork: bool,
+) -> Result<MediaSnapshot> {
     let source = session.SourceAppUserModelId()?.to_string();
     let source = if source.to_lowercase().contains("spotify") {
         "Spotify".into()
@@ -318,7 +568,35 @@ fn snapshot(
     } else {
         source
     };
-    let artwork = read_artwork(&properties, stop).ok().map(Arc::new);
+    let properties = match wait_operation!(session.TryGetMediaPropertiesAsync(), stop) {
+        Ok(properties) => properties,
+        Err(error) => {
+            let mut retained = previous
+                .filter(|previous| previous.available && previous.source == source)
+                .cloned()
+                .unwrap_or_else(|| MediaSnapshot {
+                    source: source.clone(),
+                    ..Default::default()
+                });
+            refresh_state(session, &mut retained)?;
+            // A paused, still-enumerated session can temporarily stop publishing
+            // metadata. Its playback controls remain valid, so keep its card.
+            if retained.browser() {
+                retained.available = false;
+                if retained.playing {
+                    retained.title.clear();
+                    retained.artist.clear();
+                    retained.album.clear();
+                    retained.artwork = None;
+                }
+                return Ok(retained); // Re-read the verified browser player controls.
+            }
+            if retained.available && !retained.playing {
+                return Ok(retained);
+            }
+            return Err(error);
+        }
+    };
     let mut result = MediaSnapshot {
         available: true,
         title: properties.Title()?.to_string(),
@@ -328,8 +606,19 @@ fn snapshot(
             .map(|s| s.to_string())
             .unwrap_or_default(),
         source,
-        artwork,
         ..Default::default()
+    };
+    let cached = previous.filter(|p| {
+        p.available
+            && p.title == result.title
+            && p.artist == result.artist
+            && p.album == result.album
+            && p.source == result.source
+    });
+    result.artwork = if !refresh_artwork && let Some(cached) = cached {
+        cached.artwork.clone()
+    } else {
+        read_artwork(&properties, stop).ok().map(Arc::new)
     };
     refresh_state(session, &mut result)?;
     Ok(result)
@@ -353,8 +642,11 @@ fn refresh_state(
             Some((t.EndTime().ok()?.Duration - t.StartTime().ok()?.Duration).max(0) as u64 / 10000)
         })
         .unwrap_or(0);
-    result.playing =
-        info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let status = info.PlaybackStatus()?;
+    if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed {
+        result.available = false;
+    }
+    result.playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     result.can_play = controls.IsPlayEnabled()?;
     result.can_pause = controls.IsPauseEnabled()?;
     result.can_next = controls.IsNextEnabled()?;
@@ -454,6 +746,105 @@ pub fn probe_snapshot() -> Result<MediaSnapshot> {
     }
     Ok(media)
 }
+/// Exercise the actual worker/rebind path against the currently selected source.
+/// Transport testing is opt-in and restores the initial playing state.
+pub fn verify_recovery() -> Result<()> {
+    use crate::event::{AudioFrame, Bus};
+    use std::{
+        sync::{Mutex, atomic::AtomicIsize},
+        time::{Duration, Instant},
+    };
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let bus = Bus {
+        tx,
+        hwnd: Arc::new(AtomicIsize::new(0)),
+        audio: Arc::new(Mutex::new(AudioFrame::default())),
+        audio_pending: Arc::new(AtomicBool::new(false)),
+    };
+    let mut worker = MediaWorker::start(bus, stop.clone());
+    let next = |wanted: Option<bool>, after: Option<u64>| -> Result<MediaSnapshot> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(7) {
+            if let Ok(Event::Media(media)) = rx.recv_timeout(Duration::from_millis(100))
+                && wanted.is_none_or(|p| media.playing == p)
+                && media.available
+                && after.is_none_or(|old| worker.generation.load(Ordering::Acquire) > old)
+            {
+                return Ok(media);
+            }
+        }
+        Err(Error::new(
+            HRESULT(0x800705b4u32 as i32),
+            "Timed out waiting for the media worker",
+        ))
+    };
+    let check = (|| -> Result<serde_json::Value> {
+        let initial = next(None, None)?;
+        let generation = worker.generation.load(Ordering::Acquire);
+        while rx.try_recv().is_ok() {}
+        worker.recover();
+        let rebound = next(None, Some(generation))?;
+        let reference = probe_snapshot()?;
+        let matches_live = rebound.title == reference.title
+            && rebound.artist == reference.artist
+            && rebound.source == reference.source;
+        let mut control_test = serde_json::Value::Null;
+        if std::env::args().any(|a| a == "--exercise-media-controls") {
+            let manager = wait_operation!(
+                GlobalSystemMediaTransportControlsSessionManager::RequestAsync(),
+                stop
+            )?;
+            let original = preferred_session(&manager).ok_or_else(Error::empty)?;
+            let before = snapshot(&original, &stop)?;
+            worker
+                .tx
+                .send(Command::Playback(Playback::Toggle))
+                .map_err(|_| Error::empty())?;
+            let changed = next(Some(!before.playing), None);
+            // Check the provider even if an event was missed, so a diagnostic
+            // timeout never leaves a successfully toggled source paused.
+            let actual = snapshot(&original, &stop)?;
+            let identity_same = actual.title == before.title && actual.source == before.source;
+            let mut restored = actual.playing == before.playing;
+            if !restored {
+                // Restore this exact provider even if pausing it made another
+                // background session become Windows' preferred playing source.
+                let accepted = control(&original, Playback::Toggle, &stop).is_ok();
+                let start = Instant::now();
+                while accepted && start.elapsed() < Duration::from_secs(3) {
+                    if snapshot(&original, &stop)?.playing == before.playing {
+                        restored = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            control_test = serde_json::json!({"playing_state_changed":changed.is_ok(),"initial_playing_state_restored":restored,"same_track":identity_same});
+        }
+        Ok(
+            serde_json::json!({"source":rebound.source,"initial_track":initial.title,"rebound_track":rebound.title,"connection_recreated":worker.generation.load(Ordering::Acquire)>generation,"matches_live_provider":matches_live,"transport":control_test}),
+        )
+    })();
+    stop.store(true, Ordering::Relaxed);
+    worker.shutdown();
+    let report = check?;
+    let output = std::path::Path::new("artifacts/media-recovery-verification.json");
+    std::fs::create_dir_all("artifacts").ok();
+    std::fs::write(output, serde_json::to_vec_pretty(&report).unwrap())
+        .map_err(|e| Error::new(HRESULT(0x80004005u32 as i32), e.to_string()))?;
+    if report["matches_live_provider"] != true
+        || (std::env::args().any(|a| a == "--exercise-media-controls")
+            && (report["transport"]["playing_state_changed"] != true
+                || report["transport"]["initial_playing_state_restored"] != true))
+    {
+        return Err(Error::new(
+            HRESULT(0x80004005u32 as i32),
+            "Media recovery verification failed",
+        ));
+    }
+    Ok(())
+}
 /// Read-only playback diagnostics. No lyrics, URLs, cookies or audio are saved.
 pub fn probe_timeline() -> Result<()> {
     let _a = Apartment::new()?;
@@ -467,7 +858,7 @@ pub fn probe_timeline() -> Result<()> {
     };
     let mut rows = Vec::new();
     let mut browser = super::browser::Reader::new().ok();
-    for _ in 0..4 {
+    for _ in 0..12 {
         let mut s = snapshot(&session, &stop)?;
         let native_key = crate::media::lyrics::TrackKey::from_media(&s);
         let native_position = s.position_ms;
@@ -531,11 +922,86 @@ pub fn probe_controls() -> Result<()> {
 mod selection_tests {
     use super::*;
     #[test]
+    fn a_paused_owner_is_retained_until_removed_or_another_source_starts_playing() {
+        assert_eq!(choose_session(Some(0), Some(1), &[false, false]), Some(1));
+        assert_eq!(choose_session(None, Some(1), &[false, false]), Some(1));
+        assert_eq!(choose_session(Some(0), Some(1), &[true, false]), Some(0));
+        assert_eq!(choose_session(Some(0), None, &[false]), Some(0));
+        assert_eq!(choose_session(None, Some(1), &[]), None);
+    }
+    #[test]
+    fn provider_hiccup_keeps_media_briefly_but_cannot_leave_a_stale_session_forever() {
+        let mut grace = RecoveryGrace::default();
+        let snapshot = MediaSnapshot {
+            available: true,
+            title: "Fixture".into(),
+            playing: true,
+            timeline_available: true,
+            position_ms: 10_000,
+            sampled_at_ms: 1000,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        grace.confirm(&snapshot, 1000);
+        let held = grace.interrupted(2000);
+        assert!(held.available);
+        assert_eq!(held.title, "Fixture");
+        assert_eq!(held.position(2400), 11_000);
+        assert!(!grace.interrupted(3501).available);
+        grace.confirm(&MediaSnapshot::default(), 4000);
+        assert!(!grace.interrupted(4100).available);
+    }
+    #[test]
     fn a_playing_browser_takes_over_from_a_paused_spotify_session() {
-        assert_eq!(choose_session(Some(0), &[false, true]), Some(1));
-        assert_eq!(choose_session(Some(1), &[true, true]), Some(1));
-        assert_eq!(choose_session(Some(1), &[false, false]), Some(1));
-        assert_eq!(choose_session(None, &[]), None);
-        assert_eq!(choose_session(None, &[false, true]), Some(1));
+        assert_eq!(choose_session(Some(0), None, &[false, true]), Some(1));
+        assert_eq!(choose_session(Some(1), None, &[true, true]), Some(1));
+        assert_eq!(choose_session(Some(1), None, &[false, false]), Some(1));
+        assert_eq!(choose_session(None, None, &[]), None);
+        assert_eq!(choose_session(None, None, &[false, true]), Some(1));
+    }
+    #[test]
+    fn callback_bursts_coalesce_but_preserve_metadata_even_with_a_full_queue() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let updates = Updates {
+            tx: tx.clone(),
+            metadata: Arc::new(AtomicBool::new(false)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        for _ in 0..100 {
+            updates.signal(false);
+        }
+        updates.signal(true);
+        assert!(matches!(rx.try_recv(), Ok(Command::StateChanged)));
+        assert!(rx.try_recv().is_err());
+        assert!(updates.metadata.swap(false, Ordering::AcqRel));
+        updates.pending.store(false, Ordering::Release);
+        tx.try_send(Command::Playback(Playback::Toggle))
+            .unwrap_or_else(|_| panic!("queue"));
+        updates.signal(true);
+        assert!(updates.metadata.load(Ordering::Acquire));
+        assert!(!updates.pending.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(Command::Playback(_))));
+        updates.signal(false);
+        assert!(matches!(rx.try_recv(), Ok(Command::StateChanged)));
+    }
+    #[test]
+    fn idle_heartbeats_do_not_repaint_but_track_and_control_changes_do() {
+        let a = MediaSnapshot {
+            available: true,
+            title: "First".into(),
+            can_play: true,
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.sampled_at_ms = 1000;
+        assert!(same_snapshot(&a, &b));
+        b.title = "Next".into();
+        assert!(!same_snapshot(&a, &b));
+        b = a.clone();
+        b.can_play = false;
+        assert!(!same_snapshot(&a, &b));
+        b = a.clone();
+        b.position_ms = 1;
+        assert!(!same_snapshot(&a, &b));
     }
 }

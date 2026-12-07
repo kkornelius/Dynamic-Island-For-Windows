@@ -7,6 +7,12 @@ pub enum DockMode {
     #[default]
     Floating,
     Anchored,
+    Notch,
+}
+impl DockMode {
+    pub fn is_attached(self) -> bool {
+        self != Self::Floating
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +48,7 @@ pub struct Config {
     pub position: Option<[i32; 2]>,
     pub dock_mode: DockMode,
     pub anchored_position: Option<[i32; 2]>,
+    pub notch_position: Option<[i32; 2]>,
     pub online_lyrics: bool,
     pub lyrics_offset_ms: i32,
     pub stroke_enabled: bool,
@@ -72,6 +79,7 @@ impl Default for Config {
             position: None,
             dock_mode: DockMode::Floating,
             anchored_position: None,
+            notch_position: None,
             online_lyrics: false,
             lyrics_offset_ms: 0,
             stroke_enabled: true,
@@ -96,6 +104,20 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn position_for(&self, mode: DockMode) -> Option<[i32; 2]> {
+        match mode {
+            DockMode::Floating => self.position,
+            DockMode::Anchored => self.anchored_position,
+            DockMode::Notch => self.notch_position,
+        }
+    }
+    pub fn set_position(&mut self, mode: DockMode, position: [i32; 2]) {
+        match mode {
+            DockMode::Floating => self.position = Some(position),
+            DockMode::Anchored => self.anchored_position = Some(position),
+            DockMode::Notch => self.notch_position = Some(position),
+        }
+    }
     pub fn validate(&mut self) {
         self.version = 4;
         self.stroke_color &= 0xffffff;
@@ -250,6 +272,21 @@ fn migrate_legacy_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notch_keeps_all_three_positions_and_reads_existing_settings() {
+        let mut c: Config = serde_json::from_str(
+            r#"{"dock_mode":"anchored","position":[810,40],"anchored_position":[910,0]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.position_for(DockMode::Notch), None);
+        c.set_position(DockMode::Notch, [1010, 0]);
+        c.dock_mode = DockMode::Notch;
+        let restored: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(restored.dock_mode, DockMode::Notch);
+        assert_eq!(restored.position_for(DockMode::Floating), Some([810, 40]));
+        assert_eq!(restored.position_for(DockMode::Anchored), Some([910, 0]));
+        assert_eq!(restored.position_for(DockMode::Notch), Some([1010, 0]));
+    }
     #[test]
     fn old_settings_migrate_without_changing_position_or_enabling_lyrics() {
         let mut c: Config =

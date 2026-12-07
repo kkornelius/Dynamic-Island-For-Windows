@@ -1,5 +1,13 @@
 use crate::storage::WaterConfig;
 
+pub fn parse_interval_minutes(text: &str) -> Option<u16> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse::<u32>().ok()?.clamp(1, 240) as u16)
+}
+
 /// Half-open hour range; equal endpoints mean all day. Overnight ranges work.
 pub fn in_hours(hour: u16, start: u16, end: u16) -> bool {
     if start == end {
@@ -18,6 +26,7 @@ pub fn allowed(config: &WaterConfig, hour: u16) -> bool {
 pub struct WaterReminder {
     pub next_due: u64,
     pub pending: bool,
+    repeat_at: u64,
     pub count: u32,
     pub day: u32,
 }
@@ -26,6 +35,7 @@ impl WaterReminder {
         Self {
             next_due: now + config.interval_minutes as u64 * 60_000,
             pending: false,
+            repeat_at: now + config.interval_minutes as u64 * 60_000,
             day,
             count,
         }
@@ -33,17 +43,26 @@ impl WaterReminder {
     pub fn reschedule(&mut self, now: u64, config: &WaterConfig) {
         self.next_due = now + config.interval_minutes as u64 * 60_000;
         self.pending = false;
+        self.repeat_at = self.next_due;
     }
     pub fn tick(&mut self, now: u64, hour: u16, day: u32, config: &WaterConfig) -> bool {
         if self.day != day {
             self.day = day;
             self.count = 0;
         }
-        if now >= self.next_due && !self.pending && allowed(config, hour) {
+        if now >= self.wake_due() && allowed(config, hour) {
             self.pending = true;
+            self.repeat_at = now + config.interval_minutes as u64 * 60_000;
             true
         } else {
             false
+        }
+    }
+    pub fn wake_due(&self) -> u64 {
+        if self.pending {
+            self.repeat_at
+        } else {
+            self.next_due
         }
     }
     pub fn confirm(&mut self, now: u64, config: &WaterConfig) {
@@ -53,12 +72,45 @@ impl WaterReminder {
     pub fn snooze(&mut self, now: u64) {
         self.pending = false;
         self.next_due = now + 10 * 60_000;
+        self.repeat_at = self.next_due;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unacknowledged_reminders_repeat_at_the_interval_and_respect_snooze() {
+        let config = WaterConfig {
+            enabled: true,
+            interval_minutes: 1,
+            quiet_enabled: false,
+            ..Default::default()
+        };
+        let mut water = WaterReminder::new(0, &config, 1, 0);
+        assert!(water.tick(60_000, 12, 1, &config));
+        assert!(water.pending);
+        assert!(!water.tick(60_001, 12, 1, &config));
+        assert_eq!(water.wake_due(), 120_000);
+        assert!(water.tick(120_000, 12, 1, &config));
+        assert_eq!(water.count, 0);
+        water.snooze(120_000);
+        assert!(!water.tick(180_000, 12, 1, &config));
+        assert!(water.tick(720_000, 12, 1, &config));
+        water.confirm(720_000, &config);
+        assert!(!water.pending);
+        assert_eq!(water.count, 1);
+        assert_eq!(water.wake_due(), 780_000);
+    }
+    #[test]
+    fn typed_interval_is_bounded_and_rejects_invalid_or_empty_input() {
+        assert_eq!(parse_interval_minutes(" 35 "), Some(35));
+        assert_eq!(parse_interval_minutes("0"), Some(1));
+        assert_eq!(parse_interval_minutes("99999"), Some(240));
+        for text in ["", " ", "3.5", "-10", "20min", "１２", "123456"] {
+            assert_eq!(parse_interval_minutes(text), None);
+        }
+    }
     #[test]
     fn overnight_quiet_hours() {
         let c = WaterConfig {

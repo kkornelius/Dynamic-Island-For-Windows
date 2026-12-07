@@ -6,11 +6,20 @@ use windows::{
 // The asynchronous Win32 player retains this pointer until playback finishes.
 // Embedded static storage keeps it valid without file I/O or a decoding worker.
 const WATER_GULP: &[u8] = include_bytes!("../assets/sounds/water-gulp.wav");
+const WATER_REMINDER: &[u8] = include_bytes!("../assets/sounds/water-reminder.wav");
 
 pub fn water_check_in() -> bool {
+    play(WATER_GULP)
+}
+
+pub fn water_reminder() -> bool {
+    play(WATER_REMINDER)
+}
+
+fn play(wav: &'static [u8]) -> bool {
     unsafe {
         PlaySoundA(
-            PCSTR(WATER_GULP.as_ptr()),
+            PCSTR(wav.as_ptr()),
             None,
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         )
@@ -21,6 +30,28 @@ pub fn water_check_in() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_reminder_is_audible_short_pcm_with_silent_boundaries() {
+        let wav = WATER_REMINDER;
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        let samples: Vec<_> = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s))
+            .collect();
+        assert!((0.5..1.0).contains(&(samples.len() as f64 / 24_000.0)));
+        assert_eq!(samples.first(), Some(&0));
+        assert_eq!(samples.last(), Some(&0));
+        assert!(samples.iter().any(|s| s.unsigned_abs() > 4_000));
+        assert!(samples.iter().all(|s| s.unsigned_abs() < 16_000));
+    }
 
     #[test]
     fn embedded_drinking_clip_is_short_pcm_with_silent_boundaries() {

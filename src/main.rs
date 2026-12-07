@@ -34,6 +34,12 @@ fn main() -> windows::core::Result<()> {
     result
 }
 fn run() -> windows::core::Result<()> {
+    if std::env::args().any(|a| a == "--probe-spotify-lyrics") {
+        return media::spotify_lyrics::probe();
+    }
+    if std::env::args().any(|a| a == "--verify-media-recovery") {
+        return media::sessions::verify_recovery();
+    }
     if std::env::args().any(|a| a == "--probe-timeline") {
         return media::sessions::probe_timeline();
     }

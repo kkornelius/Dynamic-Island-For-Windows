@@ -11,7 +11,7 @@ pub fn verify_reuse() -> windows::core::Result<()> {
     let mut maximum = 0u8;
     let mut stable = true;
     for scale in [1.0, 1.5, 2.5] {
-        for mode in [DockMode::Floating, DockMode::Anchored] {
+        for mode in [DockMode::Floating, DockMode::Anchored, DockMode::Notch] {
             for stroke in [true, false] {
                 s.config.dock_mode = mode;
                 s.config.stroke_enabled = stroke;
@@ -40,12 +40,12 @@ pub fn verify_reuse() -> windows::core::Result<()> {
                     let w = if expanded {
                         expanded_width(&s)
                     } else {
-                        COMPACT_WIDTH
+                        compact_size(&s).0
                     } + 2 * surface_inset(&s);
                     let h = if expanded {
                         expanded_height(&s)
                     } else {
-                        COMPACT_HEIGHT
+                        compact_size(&s).1
                     } + top_inset(&s)
                         + HALO;
                     assert!(reused.resize(w, h));
@@ -115,7 +115,7 @@ fn verify_dock() -> windows::core::Result<()> {
     let mut maximum = 0u8;
     let mut cases = 0;
     for scale in [1.0, 1.5, 2.5] {
-        for mode in [DockMode::Floating, DockMode::Anchored] {
+        for mode in [DockMode::Floating, DockMode::Anchored, DockMode::Notch] {
             for stroke in [false, true] {
                 s.config.dock_mode = mode;
                 s.config.stroke_enabled = stroke;
@@ -123,7 +123,8 @@ fn verify_dock() -> windows::core::Result<()> {
                 let h = HEIGHT + top_inset(&s) + HALO;
                 let mut reference = Canvas::new(w, h, scale)?;
                 let mut animated = Canvas::new(w, h, scale)?;
-                animated.set_dock_mix(Some(if mode == DockMode::Anchored { 1.0 } else { 0.0 }));
+                animated.set_dock_mix(Some(if mode.is_attached() { 1.0 } else { 0.0 }));
+                animated.set_notch_mix(Some(if mode == DockMode::Notch { 1.0 } else { 0.0 }));
                 draw(&mut reference, &s, now, &local);
                 draw(&mut animated, &s, now, &local);
                 reference.finish()?;
@@ -193,7 +194,7 @@ fn verify_collapse() -> windows::core::Result<()> {
     let mut maximum = 0u8;
     let mut cases = 0;
     for scale in [1.0, 1.5, 2.5] {
-        for mode in [DockMode::Floating, DockMode::Anchored] {
+        for mode in [DockMode::Floating, DockMode::Anchored, DockMode::Notch] {
             for tab in [Tab::Media, Tab::Weather, Tab::Notes, Tab::Settings] {
                 s.config.dock_mode = mode;
                 s.config.stroke_enabled = true;
@@ -201,7 +202,7 @@ fn verify_collapse() -> windows::core::Result<()> {
                 s.tab = tab;
                 s.show_lyrics = true;
                 let from = (expanded_width(&s) + 2 * gutter(&s), expanded_height(&s));
-                let target = (COMPACT_WIDTH + 2 * gutter(&s), COMPACT_HEIGHT);
+                let target = (compact_size(&s).0 + 2 * gutter(&s), compact_size(&s).1);
                 let spring = crate::motion::Spring::new(
                     now,
                     from,
@@ -299,6 +300,7 @@ fn verify_idle_face() -> windows::core::Result<()> {
     s.expanded = false;
     s.notices.clear();
     s.media.playing = false;
+    s.media.available = false;
     s.timer.reset();
     s.config.stroke_enabled = false;
     s.config.dock_mode = DockMode::Floating;
@@ -410,7 +412,7 @@ pub fn verify_partial() -> windows::core::Result<()> {
     let mut cases = 0;
     let mut failures = Vec::new();
     for scale in [1.0, 1.5, 2.5] {
-        for mode in [DockMode::Floating, DockMode::Anchored] {
+        for mode in [DockMode::Floating, DockMode::Anchored, DockMode::Notch] {
             for stroke in [false, true] {
                 for (tab, expanded, lyrics, page) in [
                     (Tab::Media, false, false, 0),
@@ -437,12 +439,12 @@ pub fn verify_partial() -> windows::core::Result<()> {
                     let w = if expanded {
                         expanded_width(&s)
                     } else {
-                        COMPACT_WIDTH
+                        compact_size(&s).0
                     } + 2 * surface_inset(&s);
                     let h = if expanded {
                         expanded_height(&s)
                     } else {
-                        COMPACT_HEIGHT
+                        compact_size(&s).1
                     } + top_inset(&s)
                         + HALO;
                     let mut reused = Canvas::new(w, h, scale)?;
@@ -518,7 +520,7 @@ pub fn verify_color_reuse() -> windows::core::Result<()> {
     let mut maximum = 0u8;
     let mut cases = 0;
     for scale in [1.0, 1.5, 2.5] {
-        for mode in [DockMode::Floating, DockMode::Anchored] {
+        for mode in [DockMode::Floating, DockMode::Anchored, DockMode::Notch] {
             for (width, glow) in [(1, 0), (3, 100)] {
                 for (tab, expanded, lyrics, page) in [
                     (Tab::Media, false, false, 0),
@@ -536,12 +538,12 @@ pub fn verify_color_reuse() -> windows::core::Result<()> {
                     let w = if expanded {
                         expanded_width(&s)
                     } else {
-                        COMPACT_WIDTH
+                        compact_size(&s).0
                     } + 2 * surface_inset(&s);
                     let h = if expanded {
                         expanded_height(&s)
                     } else {
-                        COMPACT_HEIGHT
+                        compact_size(&s).1
                     } + top_inset(&s)
                         + HALO;
                     let mut reused = Canvas::new(w, h, scale)?;

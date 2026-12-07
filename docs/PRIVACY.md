@@ -30,7 +30,11 @@ Pointer position is processed locally for hover/eyes. Fullscreen/browser avoidan
 
 ## Browser playback correction
 
-For browser YouTube playback, the app can cross-check stale Windows media metadata against the browser window caption and the player's seek/play/pause accessibility controls. It reads numeric playback position/duration and control labels only. It does not retrieve URLs, address/search field values, comments, page body text, cookies or browser history. Checks run on the media worker and do not require a browser extension.
+For browser YouTube/YouTube Music playback, the app can cross-check stale Windows media metadata against the browser window caption and known player accessibility controls. It reads playback position/duration, control labels and the current player-bar artist/album labels. If Windows transport is unavailable, an explicit Play/Pause click in the island can invoke the verified browser player button; background checks do not invoke playback. It does not retrieve URLs, address/search field values, comments, page body text, cookies or browser history. Checks run on the media worker and do not require a browser extension.
+
+## Local Spotify lyrics
+
+With lyrics enabled, a missing timed LRCLIB result can fall back to Spotify's displayed Lyrics panel. The app verifies the Spotify executable and track caption, then reads only that panel's lyric rows and active-line text color through Windows accessibility. The text remains in memory and is not uploaded or written to the lyrics cache. No Spotify cookies, tokens, account credentials, private network endpoint, screen recording or playback invocation is used. Spotify is never automatically activated or restored; minimized or unavailable panels stop providing live lines.
 
 ## Removal
 

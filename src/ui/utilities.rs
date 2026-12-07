@@ -257,6 +257,40 @@ pub(super) fn water(v: &mut View<'_>, now: u64) {
         Setting::WaterInterval,
         1,
     );
+    let editing = v.s.editing == Some(EditField::WaterInterval);
+    let action = Action::WaterIntervalEdit;
+    v.c.round(
+        324,
+        345,
+        62,
+        34,
+        9,
+        if editing || v.s.hover == Some(action) {
+            CARD
+        } else {
+            BG
+        },
+    );
+    if editing {
+        v.c.outline(324, 345, 62, 34, 9, 0xbebebe, 1.0);
+        if v.s.edit_select_all {
+            v.c.round(330, 352, 43, 20, 4, 0x484848);
+        }
+    }
+    let value = if editing {
+        format!(
+            "{}{}",
+            v.s.edit_text,
+            if v.s.edit_select_all { "" } else { "│" }
+        )
+    } else {
+        format!("{}m", v.s.config.water.interval_minutes)
+    };
+    v.c.text(&value, 324, 345, 62, 34, 13, true, WHITE, true);
+    v.hits.push(Hit {
+        rect: [324, 345, 62, 34],
+        action,
+    });
     v.c.round(28, 386, 400, 50, 13, CARD);
     v.label("Water reminders", 43, 389, 250, 22, 13, true, WHITE);
     v.label(

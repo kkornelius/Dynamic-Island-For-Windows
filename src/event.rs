@@ -25,6 +25,10 @@ pub enum Event {
     BrowserSpace(u64, bool),
     Media(MediaSnapshot),
     Lyrics(crate::media::lyrics::TrackKey, crate::media::lyrics::Status),
+    SpotifyLyrics(
+        crate::media::lyrics::TrackKey,
+        Option<crate::media::spotify_lyrics::LiveLyrics>,
+    ),
     AudioStatus(String),
     BluetoothStatus(String),
     Bluetooth {
@@ -37,7 +41,8 @@ pub enum Event {
         std::result::Result<crate::weather::Forecast, String>,
     ),
     Cities(u64, std::result::Result<Vec<crate::weather::City>, String>),
-    Error(String),
+    /// Background diagnostics belong in the local log, never in UI feedback.
+    Diagnostic(String),
 }
 #[derive(Clone)]
 pub struct Bus {

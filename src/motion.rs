@@ -23,15 +23,17 @@ pub struct DockPose {
     pub anchor: [f32; 2],
     pub size: [f32; 2],
     pub attached: f32,
+    pub notch: f32,
 }
 impl DockPose {
-    fn values(self) -> [f32; 5] {
+    fn values(self) -> [f32; 6] {
         [
             self.anchor[0],
             self.anchor[1],
             self.size[0],
             self.size[1],
             self.attached,
+            self.notch,
         ]
     }
 }
@@ -40,15 +42,15 @@ impl DockPose {
 #[derive(Clone, Copy)]
 pub struct Dock {
     start: u64,
-    from: [f32; 5],
-    velocity: [f32; 5],
-    target: [f32; 5],
+    from: [f32; 6],
+    velocity: [f32; 6],
+    target: [f32; 6],
 }
 impl Dock {
     pub fn new(now: u64, from: DockPose, target: DockPose, previous: Option<Self>) -> Self {
         let (from, velocity) = previous
             .map(|d| d.sample(now))
-            .unwrap_or((from.values(), [0.; 5]));
+            .unwrap_or((from.values(), [0.; 6]));
         Self {
             start: now,
             from,
@@ -56,7 +58,7 @@ impl Dock {
             target: target.values(),
         }
     }
-    fn sample(self, now: u64) -> ([f32; 5], [f32; 5]) {
+    fn sample(self, now: u64) -> ([f32; 6], [f32; 6]) {
         let t = (now.saturating_sub(self.start) as f32 / 380.0).min(1.0);
         let h00 = 2.0 * t * t * t - 3.0 * t * t + 1.0;
         let h10 = t * t * t - 2.0 * t * t + t;
@@ -78,6 +80,7 @@ impl Dock {
             anchor: [p[0], p[1]],
             size: [p[2].max(1.0), p[3].max(1.0)],
             attached: p[4].clamp(0.0, 1.0),
+            notch: p[5].clamp(0.0, p[4].clamp(0.0, 1.0)),
         }
     }
     pub fn done(self, now: u64) -> bool {
@@ -169,16 +172,53 @@ impl Spring {
 mod tests {
     use super::*;
     #[test]
+    fn notch_morphs_continuously_between_all_modes() {
+        let floating = DockPose {
+            anchor: [900., 40.],
+            size: [336., 58.],
+            attached: 0.,
+            notch: 0.,
+        };
+        let anchored = DockPose {
+            anchor: [900., 0.],
+            size: [360., 58.],
+            attached: 1.,
+            notch: 0.,
+        };
+        let notch = DockPose {
+            notch: 1.,
+            ..anchored
+        };
+        for from in [floating, anchored, notch] {
+            for to in [floating, anchored, notch] {
+                let d = Dock::new(100, from, to, None);
+                assert_eq!(d.pose(100).values(), from.values());
+                assert_eq!(d.pose(480).values(), to.values());
+                let reversed = Dock::new(280, d.pose(280), from, Some(d));
+                for t in 100..=480 {
+                    let p = d.pose(t);
+                    assert!((0.0..=p.attached).contains(&p.notch));
+                }
+                for i in 0..6 {
+                    assert!((d.sample(280).0[i] - reversed.sample(280).0[i]).abs() < 0.001);
+                    assert!((d.sample(280).1[i] - reversed.sample(280).1[i]).abs() < 0.01);
+                }
+            }
+        }
+    }
+    #[test]
     fn docking_moves_size_position_and_shape_together_and_reverses_continuously() {
         let floating = DockPose {
             anchor: [900., 40.],
             size: [456., 576.],
             attached: 0.,
+            notch: 0.,
         };
         let anchored = DockPose {
             anchor: [1000., 0.],
             size: [480., 576.],
             attached: 1.,
+            notch: 0.,
         };
         let attach = Dock::new(0, floating, anchored, None);
         assert_eq!(attach.pose(0).values(), floating.values());
@@ -189,7 +229,7 @@ mod tests {
         let reverse = Dock::new(150, mid, floating, Some(attach));
         let a = attach.sample(150);
         let b = reverse.sample(150);
-        for i in 0..5 {
+        for i in 0..6 {
             assert!((a.0[i] - b.0[i]).abs() < 0.001);
             assert!((a.1[i] - b.1[i]).abs() < 0.01);
         }

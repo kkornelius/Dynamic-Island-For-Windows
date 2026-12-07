@@ -48,6 +48,8 @@ struct MaskCache {
     radius: i32,
     mode: DockMode,
     attached: f32,
+    notch: f32,
+    profile_height: Option<i32>,
     style: Option<(u32, f32, f32)>,
     width: i32,
     top: Vec<Vec<EdgePixel>>,
@@ -222,16 +224,44 @@ fn shape_distance(px: f32, py: f32, w: f32, h: f32, r: f32, mode: DockMode, shou
         edge.max(-py).max(py - h).max(-side)
     }
 }
-fn dock_distance(px: f32, py: f32, w: f32, h: f32, r: f32, attached: f32, shoulder: f32) -> f32 {
+fn notch_profile(t: f32) -> (f32, f32) {
+    // Zero slope AND curvature at both joins: the lip and floor blend into
+    // the shoulders without the curvature step of the previous cubic curve.
+    let t = t.clamp(0.0, 1.0);
+    (
+        t * t * t * (10.0 + t * (-15.0 + 6.0 * t)),
+        30.0 * t * t * (1.0 - t) * (1.0 - t),
+    )
+}
+fn notch_distance(px: f32, py: f32, w: f32, h: f32) -> f32 {
+    // Longer shoulders and a shorter flat floor soften the whole silhouette.
+    let span = w * 0.42;
+    let t = ((w / 2.0 - (px - w / 2.0).abs()) / span).clamp(0.0, 1.0);
+    let (profile, derivative) = notch_profile(t);
+    let bottom = h * profile;
+    let slope = h * derivative / span;
+    ((py - bottom) / (1.0 + slope * slope).sqrt())
+        .max(-py)
+        .max(-px)
+        .max(px - w)
+}
+fn dock_distance(px: f32, py: f32, w: f32, h: f32, r: f32, mix: [f32; 2], shoulder: f32) -> f32 {
+    let [attached, notch] = mix;
     if attached <= 0.0 {
         return shape_distance(px, py, w, h, r, DockMode::Floating, shoulder);
     }
-    if attached >= 1.0 {
-        return shape_distance(px, py, w, h, r, DockMode::Anchored, shoulder);
-    }
-    let floating = shape_distance(px, py, w, h, r, DockMode::Floating, shoulder);
     let anchored = shape_distance(px, py, w, h, r, DockMode::Anchored, shoulder);
-    floating + (anchored - floating) * attached
+    let base = if attached >= 1.0 {
+        anchored
+    } else {
+        let floating = shape_distance(px, py, w, h, r, DockMode::Floating, shoulder);
+        floating + (anchored - floating) * attached
+    };
+    if notch > 0.0 {
+        base + (notch_distance(px, py, w, h) - anchored) * notch
+    } else {
+        base
+    }
 }
 #[inline(always)]
 fn composite(pixels: &mut [u8], offset: usize, edge: &EdgePixel, scale: f32) {
@@ -298,6 +328,7 @@ pub struct Canvas {
     mask_cache: RefCell<Option<MaskCache>>,
     partial: Cell<Option<[i32; 4]>>,
     dock_mix: Cell<Option<f32>>,
+    notch_mix: Cell<Option<f32>>,
     border_luts: RefCell<Vec<GlassLut>>,
     surface: Surface,
 }
@@ -391,6 +422,7 @@ impl Canvas {
                 mask_cache: RefCell::new(None),
                 partial: Cell::new(None),
                 dock_mix: Cell::new(None),
+                notch_mix: Cell::new(None),
                 border_luts: RefCell::new(Vec::new()),
                 surface: Surface { dc, bitmap, old },
             })
@@ -507,6 +539,22 @@ impl Canvas {
                 },
                 &self.brush,
             );
+        }
+    }
+    pub fn scaled(&self, origin: [f32; 2], factor: f32, draw: impl FnOnce(&Self)) {
+        unsafe {
+            let mut original = Matrix3x2::identity();
+            self.target.GetTransform(&mut original);
+            let mut scaled = original;
+            scaled.M11 *= factor;
+            scaled.M12 *= factor;
+            scaled.M21 *= factor;
+            scaled.M22 *= factor;
+            scaled.M31 += origin[0];
+            scaled.M32 += origin[1];
+            self.target.SetTransform(&scaled);
+            draw(self);
+            self.target.SetTransform(&original);
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1190,6 +1238,9 @@ impl Canvas {
     pub fn set_dock_mix(&self, attached: Option<f32>) {
         self.dock_mix.set(attached.map(|q| q.clamp(0.0, 1.0)));
     }
+    pub fn set_notch_mix(&self, notch: Option<f32>) {
+        self.notch_mix.set(notch.map(|q| q.clamp(0.0, 1.0)));
+    }
     pub fn hit_test(&self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return false;
@@ -1206,7 +1257,7 @@ impl Canvas {
             self.width as f32 - 2.0 * pad,
             self.height as f32 - top - pad,
             c.radius as f32 * self.scale,
-            c.attached,
+            [c.attached, c.notch],
             12.0 * self.scale,
         ) <= 0.0
     }
@@ -1216,9 +1267,20 @@ impl Canvas {
         let attached = self
             .dock_mix
             .get()
-            .unwrap_or(if mode == DockMode::Anchored { 1.0 } else { 0.0 });
+            .unwrap_or(if mode.is_attached() { 1.0 } else { 0.0 });
         let top = pad * (1.0 - attached);
         let body_height = self.height as f32 - top - pad;
+        // Expanded panels and notification cards retain their full usable area.
+        let compact = ((82.0 - body_height / self.scale) / 38.0).clamp(0.0, 1.0);
+        let notch = self
+            .notch_mix
+            .get()
+            .unwrap_or(if mode == DockMode::Notch { 1.0 } else { 0.0 })
+            .min(attached)
+            * compact
+            * compact
+            * (3.0 - 2.0 * compact);
+        let profile_height = (notch > 0.0).then_some(self.height);
         let radius = radius
             .min((body_height / (2.0 * self.scale)).floor() as i32)
             .max(1);
@@ -1229,12 +1291,18 @@ impl Canvas {
             c.radius != radius
                 || c.mode != mode
                 || c.attached != attached
+                || c.notch != notch
+                || c.profile_height != profile_height
                 || shape_style(c.style) != shape_style(self.border.get())
                 || c.width != self.width
         }) {
             let w = self.width as f32 - 2.0 * pad;
             // Canonical top/bottom slices and a single side row survive every height-only resize.
-            let h = 2.0 * band as f32 + 2.0;
+            let h = if profile_height.is_some() {
+                body_height
+            } else {
+                2.0 * band as f32 + 2.0
+            };
             let mut luts = self.border_luts.borrow_mut();
             if luts
                 .first()
@@ -1273,7 +1341,7 @@ impl Canvas {
                 let qy = (py - h / 2.0).abs() - (h / 2.0 - r);
                 let mut result = Vec::with_capacity(self.width as usize);
                 for (x, &(px, qx, a, b)) in columns.iter().enumerate() {
-                    let sd = dock_distance(px, py, w, h, r, attached, 12.0 * self.scale);
+                    let sd = dock_distance(px, py, w, h, r, [attached, notch], 12.0 * self.scale);
                     let limit = if self.border.get().is_some() {
                         -band as f32
                     } else {
@@ -1311,6 +1379,8 @@ impl Canvas {
                 radius,
                 mode,
                 attached,
+                notch,
+                profile_height,
                 style: self.border.get(),
                 width: self.width,
                 top: upper,
@@ -1367,18 +1437,16 @@ impl Canvas {
                 .partial
                 .get()
                 .map(|r| {
-                    let x0 = ((r[0]
-                        + (super::HALO + if c.mode == DockMode::Anchored { 12 } else { 0 }))
+                    let x0 = ((r[0] + (super::HALO + if c.mode.is_attached() { 12 } else { 0 }))
                         as f32
                         * self.scale)
                         .floor() as i32;
                     let y0 = ((r[1] as f32 * self.scale) + top).floor() as i32;
-                    let x1 = (((r[0]
-                        + r[2]
-                        + (super::HALO + if c.mode == DockMode::Anchored { 12 } else { 0 }))
-                        as f32)
-                        * self.scale)
-                        .ceil() as i32;
+                    let x1 =
+                        (((r[0] + r[2] + (super::HALO + if c.mode.is_attached() { 12 } else { 0 }))
+                            as f32)
+                            * self.scale)
+                            .ceil() as i32;
                     let y1 = (((r[1] + r[3]) as f32 * self.scale) + top).ceil() as i32;
                     [
                         x0.clamp(0, self.width),
@@ -1660,5 +1728,44 @@ fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod notch_tests {
+    use super::{notch_distance, notch_profile};
+    #[test]
+    fn shoulder_joins_have_no_slope_or_curvature_step() {
+        assert_eq!(notch_profile(0.0), (0.0, 0.0));
+        assert_eq!(notch_profile(1.0), (1.0, 0.0));
+        let epsilon = 0.001;
+        assert!(notch_profile(epsilon).1 / epsilon < 0.04);
+        assert!(notch_profile(1.0 - epsilon).1 / epsilon < 0.04);
+        for i in 0..100 {
+            let a = notch_profile(i as f32 / 100.0);
+            let b = notch_profile((i + 1) as f32 / 100.0);
+            assert!(a.0 <= b.0 && a.1 >= 0.0);
+        }
+    }
+    #[test]
+    fn phone_notch_is_mirrored_and_keeps_eyes_inside_transparent_shoulders() {
+        for x in 0..360 {
+            for y in 0..86 {
+                assert!(
+                    (notch_distance(x as f32, y as f32, 360., 58.)
+                        - notch_distance((360 - x) as f32, y as f32, 360., 58.))
+                    .abs()
+                        < 0.001
+                );
+            }
+        }
+        for x in [150., 180., 210.] {
+            assert!(notch_distance(x, 26., 360., 58.) < 0.0);
+            assert!(notch_distance(x, 59., 360., 58.) > 0.0);
+        }
+        assert!(notch_distance(20., 45., 360., 58.) > 0.0);
+        assert!(notch_distance(340., 45., 360., 58.) > 0.0);
+        assert!(notch_distance(180., -1., 360., 58.) > 0.0);
+        assert!(notch_distance(-1., 0., 360., 58.) > 0.0);
     }
 }

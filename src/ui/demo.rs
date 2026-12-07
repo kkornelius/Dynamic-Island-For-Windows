@@ -127,10 +127,11 @@ pub fn render_demo() -> Result<()> {
         };
         target.0 += 2 * gutter(&s);
         let dock = (previous_mode != mode).then(|| {
-            let pose = |size: (i32, i32), mode| crate::motion::DockPose {
+            let pose = |size: (i32, i32), mode: DockMode| crate::motion::DockPose {
                 anchor: [0., if mode == DockMode::Floating { 28. } else { 0. }],
                 size: [size.0 as f32, size.1 as f32],
-                attached: if mode == DockMode::Anchored { 1. } else { 0. },
+                attached: if mode.is_attached() { 1. } else { 0. },
+                notch: if mode == DockMode::Notch { 1. } else { 0. },
             };
             crate::motion::Dock::new(
                 scene_start,
@@ -166,6 +167,7 @@ pub fn render_demo() -> Result<()> {
                 .map(|q| (HALO as f32 * (1.0 - q)).round() as i32)
                 .unwrap_or_else(|| top_inset(&s));
             canvas.set_dock_mix(attached);
+            canvas.set_notch_mix(dock.map(|d| d.pose(time).notch));
             if !canvas.resize(size.0 + 2 * HALO, size.1 + top + HALO) {
                 return Err(Error::new(
                     E_INVALIDARG,

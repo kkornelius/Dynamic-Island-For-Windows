@@ -6,7 +6,7 @@ pub(super) fn fixture_state() -> (State, u64) {
     let mut state = State::new(now, LocalTime::get().key());
     state.config.online_lyrics = false;
     state.config.opacity = 100;
-    state.status = "Design preview · original test text".into();
+    state.status.clear();
     let mut pixels = Vec::with_capacity(160 * 160 * 4);
     for y in 0..160 {
         for x in 0..160 {
@@ -90,9 +90,15 @@ pub fn render_design() -> windows::core::Result<()> {
     for (name, expanded, tab, mode, page) in [
         ("floating-compact", false, Tab::Media, DockMode::Floating, 0),
         ("anchored-compact", false, Tab::Media, DockMode::Anchored, 0),
+        ("notch-idle", false, Tab::Media, DockMode::Notch, 0),
+        ("notch-media", false, Tab::Media, DockMode::Notch, 0),
+        ("notch-settings", true, Tab::Settings, DockMode::Notch, 0),
+        ("paused-compact", false, Tab::Media, DockMode::Floating, 0),
+        ("paused-player", true, Tab::Media, DockMode::Floating, 0),
         ("media-player", true, Tab::Media, DockMode::Floating, 0),
         ("media-lyrics", true, Tab::Media, DockMode::Floating, 0),
         ("water", true, Tab::Water, DockMode::Floating, 0),
+        ("water-input", true, Tab::Water, DockMode::Floating, 0),
         ("weather", true, Tab::Weather, DockMode::Floating, 0),
         ("notes", true, Tab::Notes, DockMode::Floating, 0),
         ("anchored-notes", true, Tab::Notes, DockMode::Anchored, 0),
@@ -127,25 +133,26 @@ pub fn render_design() -> windows::core::Result<()> {
         ),
         ("timer", true, Tab::Timer, DockMode::Floating, 0),
     ] {
-        state.status = if name == "settings-features" {
-            String::new()
-        } else {
-            "Design preview · original test text".into()
-        };
+        state.status.clear();
         state.show_lyrics = name.contains("lyrics") || name == "anchored-media";
         state.expanded = expanded;
         state.tab = tab;
         state.config.dock_mode = mode;
         state.settings_page = page;
+        state.media.available = name != "notch-idle";
+        state.media.playing = !["notch-idle", "paused-compact", "paused-player"].contains(&name);
+        state.editing = (name == "water-input").then_some(EditField::WaterInterval);
+        state.edit_text = "30".into();
+        state.edit_select_all = true;
         let width = if expanded {
             expanded_width(&state)
         } else {
-            COMPACT_WIDTH
+            compact_size(&state).0
         };
         let height = if expanded {
             expanded_height(&state)
         } else {
-            COMPACT_HEIGHT
+            compact_size(&state).1
         };
         let mut canvas = Canvas::new(
             width + 2 * surface_inset(&state),

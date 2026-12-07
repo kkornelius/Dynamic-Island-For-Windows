@@ -30,7 +30,7 @@ pub const MEDIA_WIDTH: i32 = 748;
 pub const HEIGHT: i32 = 576;
 pub const HALO: i32 = 28;
 pub fn top_inset(s: &State) -> i32 {
-    if s.config.dock_mode == DockMode::Anchored {
+    if s.config.dock_mode.is_attached() {
         0
     } else {
         HALO
@@ -41,8 +41,15 @@ pub fn surface_inset(s: &State) -> i32 {
 }
 pub const COMPACT_WIDTH: i32 = 336;
 pub const COMPACT_HEIGHT: i32 = 58;
+pub fn compact_size(s: &State) -> (i32, i32) {
+    if s.config.dock_mode == DockMode::Notch {
+        (224, 44)
+    } else {
+        (COMPACT_WIDTH, COMPACT_HEIGHT)
+    }
+}
 pub fn gutter(s: &State) -> i32 {
-    if s.config.dock_mode == DockMode::Anchored {
+    if s.config.dock_mode.is_attached() {
         12
     } else {
         0
@@ -63,8 +70,14 @@ pub fn meter_rect(s: &State) -> Option<[i32; 4]> {
     if s.expanded {
         Some([expanded_width(s) - 112, 18, 38, 18])
     } else if s.media.available && !s.idle() {
-        s.media.playing.then_some([290, 19, 30, 20])
-    } else if s.idle() {
+        s.media
+            .playing
+            .then_some(if s.config.dock_mode == DockMode::Notch {
+                [164, 2, 18, 10]
+            } else {
+                [290, 19, 30, 20]
+            })
+    } else if s.idle() || s.config.dock_mode == DockMode::Notch {
         None
     } else {
         Some([280, 17, 40, 22])
@@ -260,14 +273,14 @@ pub fn draw(c: &mut Canvas, s: &State, now: u64, local: &LocalTime) -> Vec<Hit> 
     } else if s.expanded {
         expanded_width(s)
     } else {
-        COMPACT_WIDTH
+        compact_size(s).0
     };
     let h = if !s.notices.is_empty() {
         82
     } else if s.expanded {
         expanded_height(s)
     } else {
-        COMPACT_HEIGHT
+        compact_size(s).1
     };
     backdrop(c, s, w, h, s.expanded);
     contents(c, s, now, local, s.expanded)
@@ -322,7 +335,7 @@ pub fn draw_collapsing(
     );
     c.content_layer(
         bounds,
-        (w - COMPACT_WIDTH) as f32 / 2.0,
+        (w - compact_size(s).0) as f32 / 2.0,
         visual.capsule_alpha,
         |c| {
             contents(c, s, now, local, false);
@@ -369,6 +382,19 @@ fn contents(c: &mut Canvas, s: &State, now: u64, local: &LocalTime, expanded: bo
         return v.hits;
     }
     if !expanded {
+        if s.config.dock_mode == DockMode::Notch {
+            notch_compact(&mut v, now);
+            v.hits.push(Hit {
+                rect: [
+                    -gutter(s),
+                    0,
+                    compact_size(s).0 + 2 * gutter(s),
+                    compact_size(s).1,
+                ],
+                action: Action::Expand,
+            });
+            return v.hits;
+        }
         if s.media.available && !s.idle() {
             if s.media.spotify() {
                 v.c.spotify(18, 18, 22);
@@ -380,7 +406,7 @@ fn contents(c: &mut Canvas, s: &State, now: u64, local: &LocalTime, expanded: bo
             let line = s
                 .lyrics
                 .current_line(&s.media, now, s.config.lyrics_offset_ms)
-                .filter(|l| !l.is_empty());
+                .map(|line| if line.is_empty() { "•••" } else { line });
             v.label(
                 &s.media.title,
                 54,
@@ -404,7 +430,7 @@ fn contents(c: &mut Canvas, s: &State, now: u64, local: &LocalTime, expanded: bo
             if s.media.playing {
                 v.meter(290, 19, 30, 20, now);
             } else {
-                icons::draw(v.c, Icon::Pause, 294, 21, 17, MUTED);
+                icons::draw(v.c, Icon::Play, 294, 21, 17, MUTED);
             }
         } else if s.idle() {
             v.label(
@@ -511,6 +537,64 @@ fn contents(c: &mut Canvas, s: &State, now: u64, local: &LocalTime, expanded: bo
         );
     }
     v.hits
+}
+fn notch_compact(v: &mut View<'_>, now: u64) {
+    let s = v.s;
+    if s.media.available && !s.idle() {
+        if s.media.spotify() {
+            v.c.spotify(36, 2, 16);
+        } else if let Some(art) = &s.media.artwork {
+            v.c.artwork(art, 36, 2, 16);
+        } else {
+            icons::draw(v.c, Icon::Music, 36, 2, 16, WHITE);
+        }
+        let line = s
+            .lyrics
+            .current_line(&s.media, now, s.config.lyrics_offset_ms)
+            .map(|line| if line.is_empty() { "•••" } else { line });
+        v.label(
+            &s.media.title,
+            56,
+            0,
+            108,
+            17,
+            10,
+            line.is_none(),
+            if line.is_some() { MUTED } else { WHITE },
+        );
+        v.label(
+            line.unwrap_or(&s.media.artist),
+            56,
+            17,
+            112,
+            18,
+            10,
+            line.is_some(),
+            if line.is_some() { WHITE } else { MUTED },
+        );
+        if s.media.playing {
+            v.meter(164, 2, 18, 10, now);
+        } else {
+            icons::draw(v.c, Icon::Play, 164, 2, 10, MUTED);
+        }
+    } else if s.idle() {
+        v.c.scaled([112., 20.], 0.85, |c| {
+            face::draw(c, s.face.pose(now), 0., 0.)
+        });
+    } else {
+        icons::draw(v.c, Icon::Timer, 77, 9, 14, MUTED);
+        v.c.text(
+            &format_duration(s.timer.remaining_ms(now)),
+            98,
+            5,
+            80,
+            28,
+            17,
+            true,
+            WHITE,
+            false,
+        );
+    }
 }
 fn media(v: &mut View<'_>, now: u64) {
     let m = &v.s.media;
@@ -637,6 +721,32 @@ fn media(v: &mut View<'_>, now: u64) {
 fn lyrics(v: &mut View<'_>, now: u64) {
     let x = 354;
     let width = 362;
+    if let Some(live) = v.s.lyrics.live_for(&v.s.media, now) {
+        let index = live.active;
+        if let Some(previous) = index.checked_sub(1).and_then(|i| live.lines.get(i)) {
+            v.c.text_block(previous, x, 62, width, 40, 15, false, DIM);
+        }
+        if let Some(current) = live.lines.get(index) {
+            v.c.text_block(
+                if current.is_empty() {
+                    "•••"
+                } else {
+                    current
+                },
+                x,
+                110,
+                width,
+                66,
+                23,
+                true,
+                WHITE,
+            );
+        }
+        if let Some(next) = live.lines.get(index + 1) {
+            v.c.text_block(next, x, 182, width, 43, 16, false, MUTED);
+        }
+        return;
+    }
     if let Some(d) = v.s.lyrics.document() {
         if d.instrumental {
             v.c.text_block("Just the music.", x, 120, width, 60, 24, true, WHITE);
@@ -760,20 +870,23 @@ fn settings(v: &mut View<'_>) {
             for (i, (label, mode)) in [
                 ("Floating", DockMode::Floating),
                 ("Anchored", DockMode::Anchored),
+                ("Notch", DockMode::Notch),
             ]
             .into_iter()
             .enumerate()
             {
                 v.button(
                     label,
-                    [28 + i as i32 * 204, 148, 194, 48],
+                    [28 + i as i32 * 136, 148, 128, 48],
                     Action::Dock(mode),
                     c.dock_mode == mode,
                     true,
                 );
             }
             v.label(
-                if c.dock_mode == DockMode::Anchored {
+                if c.dock_mode == DockMode::Notch {
+                    "Curved phone-style notch"
+                } else if c.dock_mode == DockMode::Anchored {
                     "Attached to the top edge"
                 } else {
                     "A floating capsule you can move"
@@ -871,13 +984,13 @@ fn settings(v: &mut View<'_>) {
             );
             v.toggle(
                 "Bluetooth notifications",
-                &v.s.bluetooth_status,
+                "",
                 313,
                 Setting::Bluetooth,
                 c.bluetooth,
             );
             v.toggle(
-                "Timer sound",
+                "Alert sound",
                 "Uses the Windows system volume",
                 375,
                 Setting::Alarm,
